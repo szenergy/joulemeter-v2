@@ -62,26 +62,28 @@ void Error_Handler(void);
 /* USER CODE END EFP */
 
 /* Private defines -----------------------------------------------------------*/
-#define ALERT1_Pin GPIO_PIN_0
+#define SD_CS_Pin GPIO_PIN_2
+#define SD_CS_GPIO_Port GPIOA
+#define SD_DETECT_Pin GPIO_PIN_3
+#define SD_DETECT_GPIO_Port GPIOA
+#define LED2_Pin GPIO_PIN_0
+#define LED2_GPIO_Port GPIOB
+#define LED1_Pin GPIO_PIN_1
+#define LED1_GPIO_Port GPIOB
+#define LED3_Pin GPIO_PIN_2
+#define LED3_GPIO_Port GPIOB
+#define INA_HI_CS_Pin GPIO_PIN_11
+#define INA_HI_CS_GPIO_Port GPIOB
+#define ALERT1_Pin GPIO_PIN_8
 #define ALERT1_GPIO_Port GPIOA
-#define SPI1_CS_Pin GPIO_PIN_2
-#define SPI1_CS_GPIO_Port GPIOA
-#define SPI2_CS_Pin GPIO_PIN_11
-#define SPI2_CS_GPIO_Port GPIOB
-#define ALERT2_Pin GPIO_PIN_8
-#define ALERT2_GPIO_Port GPIOA
 #define CAN_STANDBY_Pin GPIO_PIN_9
 #define CAN_STANDBY_GPIO_Port GPIOA
 #define CAN_SHUTDOWN_Pin GPIO_PIN_10
 #define CAN_SHUTDOWN_GPIO_Port GPIOA
-#define SPI3_CS_Pin GPIO_PIN_6
-#define SPI3_CS_GPIO_Port GPIOB
-#define LED1_Pin GPIO_PIN_7
-#define LED1_GPIO_Port GPIOB
-#define LED2_Pin GPIO_PIN_8
-#define LED2_GPIO_Port GPIOB
-#define LED3_Pin GPIO_PIN_9
-#define LED3_GPIO_Port GPIOB
+#define ALERT2_Pin GPIO_PIN_15
+#define ALERT2_GPIO_Port GPIOA
+#define INA_LO_CS_Pin GPIO_PIN_6
+#define INA_LO_CS_GPIO_Port GPIOB
 
 /* USER CODE BEGIN Private defines */
 

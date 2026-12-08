@@ -15,9 +15,9 @@ static INA229_Handle INA_Low;
 static INA229_Handle INA_High;
 
 void User_INA229_Init() {
-	HAL_GPIO_WritePin(SPI2_CS_GPIO_Port, SPI2_CS_Pin, GPIO_PIN_RESET);
-	HAL_GPIO_WritePin(SPI1_CS_GPIO_Port, SPI1_CS_Pin, GPIO_PIN_RESET);
-	INA229_Init(&INA_Low, &hspi2, 0.0004F, 100);
+	HAL_GPIO_WritePin(INA_LO_CS_GPIO_Port, INA_LO_CS_Pin, GPIO_PIN_RESET);
+	HAL_GPIO_WritePin(INA_HI_CS_GPIO_Port, INA_HI_CS_Pin, GPIO_PIN_RESET);
+	INA229_Init(&INA_Low, &hspi3, 0.0004F, 100);
 	INA229_Reset();
 	INA229_SetADCRange(1);
 	INA229_SetMaxCurrentShunt(45.0F, 0.0004F);
@@ -25,7 +25,7 @@ void User_INA229_Init() {
 	INA229_SetBusVoltageConversionTime(5);		// 1052 us
 	INA229_SetAverage(2);						// 16x averaging
 	INA229_SetMode(0x9);						// Continuous Shunt and Bus Voltage
-	INA229_Init(&INA_High, &hspi1, 0.0004F, 45.0F);
+	INA229_Init(&INA_High, &hspi2, 0.0004F, 45.0F);
 	INA229_SetADCRange(1);
 	INA229_SetMaxCurrentShunt(45.0F, 0.0004F);
 	INA229_SetShuntVoltageConversionTime(5);
