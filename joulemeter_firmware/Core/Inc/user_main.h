@@ -11,19 +11,18 @@
 // Use configured peripherals outside main.c
 #include "main.h"
 
+// The fatal error code is shown as the number of LED3 blinks.
 typedef enum {
 	UERR_UNKNOWN = 1,				// FATAL errors, halt execution
 	UERR_TIM_20hz_START_FAIL,
 	UERR_CAN_START_FAIL,
 	UERR_CAN_FILTER_FAIL,
 	UERR_CAN_NOTIFY_FAIL,
+	UERR_INA_HIGH_NOT_FOUND,
+	UERR_INA_LOW_NOT_FOUND,
+	UERR_TIM6_NOT_1MHZ,
 	UERR_CAN_SEND_FAIL = 128,		// Non FATAL errors, continue but display a warning
 } USER_ERROR;
-
-typedef struct {
-	CAN_RxHeaderTypeDef header;
-	uint8_t data[8];
-} CAN_MESSAGE;
 
 void User_Init();
 void User_Loop();

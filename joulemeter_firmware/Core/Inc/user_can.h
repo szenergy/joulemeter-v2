@@ -1,0 +1,34 @@
+/*
+ * user_can.h
+ */
+
+#ifndef INC_USER_CAN_H_
+#define INC_USER_CAN_H_
+
+#include <stdint.h>
+#include <stdbool.h>
+
+#define USER_CAN_RX_BUFFER_LEN 256U
+
+#define USER_CAN_FLAG_EXT 0x01U
+#define USER_CAN_FLAG_RTR 0x02U
+
+typedef struct {
+	uint64_t timestamp_us;			// Taken when the frame is read from the hardware FIFO, not at reception on the bus
+	uint32_t id;
+	uint8_t dlc;
+	uint8_t data[8];
+} User_CAN_Frame;
+
+typedef struct {
+	uint32_t received;
+	uint32_t dropped_buffer_full;
+} User_CAN_Stats;
+
+void User_CAN_Init();
+// Main loop only: the ring buffer has a single consumer.
+bool User_CAN_Pop(User_CAN_Frame *frame);
+User_CAN_Stats User_CAN_GetStats();
+void User_CAN_SendStd(uint16_t id, const uint8_t *data, uint8_t dlc);
+
+#endif /* INC_USER_CAN_H_ */

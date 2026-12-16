@@ -65,12 +65,18 @@ The web app does not exist yet. It will live in its own top-level folder (for ex
 ## Firmware behaviour
 
 - Core clock 16 MHz from HSE. TIM6 makes a 20 Hz tick, and the main loop sleeps (WFI) between ticks.
-- On every tick, both INA229s are read. Voltage and current are the average of the two sensors.
-  Power is `V × I`, and energy is integrated as `P × 0.05 s`.
+  TIM6 also provides a 1 µs timebase (`User_Time_Us()`).
+- At startup, both INA229s are reset and their manufacturer and device IDs are checked (fatal error 6 or 7 if a sensor does not answer).
+  They run in continuous shunt + bus mode with the ±163.84 mV range, which gives 32.8 A full scale with the 5 mΩ shunts.
+- On every tick, both INA229s are read. Current is the average of the two sensors.
+  Voltage is the high-side input voltage minus both shunt drops, which is the voltage at the load.
+  Power is `V × I`, and energy is integrated as a 64-bit integer in nJ over the measured time since the previous tick, so regenerative energy is subtracted.
 - A CAN frame is sent on every tick (see below).
-- CAN1 is configured to accept all messages into FIFO0. Received messages are not handled yet.
+- CAN1 accepts all messages. Every received frame is timestamped (µs) and put in a 1024-frame ring buffer.
+  The main loop drains the buffer and discards the frames until the SD logger exists.
+- The RTC runs from the 32.768 kHz crystal and is kept on VBAT. It is only set to the default date if it was never set with `User_RTC_Set()` (a backup register marks it valid).
 - USB enumerates as a CDC virtual COM port, but no protocol is implemented.
-- The SD card driver, the RTC handling and the logger are not implemented.
+- The SD card driver and the logger are not implemented.
 
 ### CAN output
 
