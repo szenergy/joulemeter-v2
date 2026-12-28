@@ -24,6 +24,7 @@ FATFS USERFatFS;    /* File system object for USER logical drive */
 FIL USERFile;       /* File object for USER */
 
 /* USER CODE BEGIN Variables */
+#include "user_rtc.h"
 
 /* USER CODE END Variables */
 
@@ -45,7 +46,12 @@ void MX_FATFS_Init(void)
 DWORD get_fattime(void)
 {
   /* USER CODE BEGIN get_fattime */
-  return 0;
+  if (!User_RTC_IsValid()) return (1UL << 21) | (1UL << 16);	// 1980-01-01, the FAT epoch
+
+  User_RTC_DateTime dt;
+  User_RTC_Get(&dt);
+  return ((DWORD)(dt.year - 1980U) << 25) | ((DWORD)dt.month << 21) | ((DWORD)dt.day << 16)
+       | ((DWORD)dt.hour << 11) | ((DWORD)dt.minute << 5) | (dt.second / 2U);
   /* USER CODE END get_fattime */
 }
 

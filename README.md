@@ -28,10 +28,12 @@ The board's **USB-C port** gives easy access to the recorded data and enables **
 The client is a **web app (WASM + PWA)**, so anyone on the team can use it without installing anything.
 The web app:
 
-- communicates with the Joulemeter over USB,
-- lists, downloads and saves log files from the SD card,
-- shows live CAN traffic and live joulemeter values,
-- sets the panel's RTC from the computer's clock.
+- communicates with the Joulemeter over USB (Web Serial, desktop Chrome or Edge),
+- lists, downloads and saves log files from the SD card, also while the car is logging,
+- shows live CAN traffic, decoded with the car's DBC file, and live joulemeter values,
+- exports logs as decoded CSV or xlsx, raw CSV / candump, or the original binary file,
+- sets the panel's RTC from the computer's clock,
+- works offline once it has been opened.
 
 ---
 
@@ -54,10 +56,16 @@ joulemeter_firmware/          STM32CubeIDE project
 ├── Core/Src/main.c           CubeMX-generated init; calls User_Init() / User_Loop()
 ├── Core/Src/user_main.c      Application: 20 Hz scheduler, CAN setup, energy CAN frame, error handling
 ├── Core/Src/user_ina229.c    Configuration and reading of the two INA229s, power/energy integration
+├── Core/Src/user_can.c       CAN RX interrupt and timestamped ring buffer, CAN TX
+├── Core/Src/user_logger.c    SD card logger: block pool, file creation, raw sector writes
+├── Core/Src/user_logfmt.c    Log block and record format (pure C, shared with host tools)
+├── Core/Src/user_sd.c        SD card SPI driver
 ├── INA229/                   Third-party INA229 SPI driver (github.com/neuphil/INA229_driver)
 ├── FATFS/                    Filesystem glue library
 ├── USB_DEVICE/               USB CDC (virtual COM port) device stack
 └── Middlewares/, Drivers/    ST HAL, USB device library, FatFs
+tests/                        Host unit tests for the pure C modules (`make`)
+tools/jmlog_decode.py         SD log → candump text or CSV (Python 3, standard library only)
 ```
 
 The web app does not exist yet. It will live in its own top-level folder (for example `webapp/`).
@@ -72,11 +80,13 @@ The web app does not exist yet. It will live in its own top-level folder (for ex
   Voltage is the high-side input voltage minus both shunt drops, which is the voltage at the load.
   Power is `V × I`, and energy is integrated as a 64-bit integer in nJ over the measured time since the previous tick, so regenerative energy is subtracted.
 - A CAN frame is sent on every tick (see below).
-- CAN1 accepts all messages. Every received frame is timestamped (µs) and put in a 1024-frame ring buffer.
-  The main loop drains the buffer and discards the frames until the SD logger exists.
+- CAN1 accepts all messages. Every received frame is timestamped (µs) and put in a 256-frame ring buffer.
+- The logger writes every received frame, and the panel's own energy frames, to the SD card. Each power-up creates `log_YYYYMMDD_HHmmss.bin`
+  (or `log_notime_NNNNNN.bin` without a valid RTC) in 64 MB chunks. Data reaches the card at least once per second, so a power cut loses at most about 1 s.
+  Short sessions are trimmed at the next power-up, and the oldest logs are deleted when the card is full. CAN error states are logged too.
+  Decode a log with `python3 tools/jmlog_decode.py [--csv] log_….bin`. The format and the design are described in AGENTS.md section 2. Not tested on hardware yet.
 - The RTC runs from the 32.768 kHz crystal and is kept on VBAT. It is only set to the default date if it was never set with `User_RTC_Set()` (a backup register marks it valid).
 - USB enumerates as a CDC virtual COM port, but no protocol is implemented.
-- The SD card driver and the logger are not implemented.
 
 ### CAN output
 

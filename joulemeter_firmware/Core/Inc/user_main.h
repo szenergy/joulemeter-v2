@@ -11,6 +11,8 @@
 // Use configured peripherals outside main.c
 #include "main.h"
 
+#define USER_FIRMWARE_VERSION 1U		// Stored in every log file
+
 // The fatal error code is shown as the number of LED3 blinks.
 typedef enum {
 	UERR_UNKNOWN = 1,				// FATAL errors, halt execution

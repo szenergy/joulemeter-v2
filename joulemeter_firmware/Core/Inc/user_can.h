@@ -10,8 +10,6 @@
 
 #define USER_CAN_RX_BUFFER_LEN 256U
 
-#define USER_CAN_FLAG_EXT 0x01U
-#define USER_CAN_FLAG_RTR 0x02U
 
 typedef struct {
 	uint64_t timestamp_us;			// Taken when the frame is read from the hardware FIFO, not at reception on the bus
@@ -30,5 +28,8 @@ void User_CAN_Init();
 bool User_CAN_Pop(User_CAN_Frame *frame);
 User_CAN_Stats User_CAN_GetStats();
 void User_CAN_SendStd(uint16_t id, const uint8_t *data, uint8_t dlc);
+// Main loop only. Returns true if error events were latched since the previous call.
+// *esr is the current CAN_ESR, read before its last error code is reset.
+bool User_CAN_TakeErrorStatus(uint32_t *esr);
 
 #endif /* INC_USER_CAN_H_ */

@@ -1,0 +1,21 @@
+(1797431405.550000) can0 18FF50E5#DEADBEEF01020304
+(1797431405.600000) can0 123#DEADBEEF
+(1797431405.650000) can0 350#DEADBEEF01020304
+(1797431405.660000) can0 7DF#
+(1797433200.500000) can0 100#DE
+time_s,type,id,dlc,data,info
+1797431405.500000,session,,,,firmware 1 chunk 0 rtc valid
+1797431405.550000,frame,18FF50E5,8,DEADBEEF01020304,
+1797431405.600000,frame,123,4,DEADBEEF,
+1797431405.650000,frame,350,8,DEADBEEF01020304,
+1797431405.660000,frame,7DF,0,,
+1797431405.670000,dropped,,,,3
+1797431405.680000,can_error,,,,esr 0x00050015 tec 5 rec 0 lec 1 warning bus-off new-errors
+1797433200.000000,time_set,,,,2026-12-16 15:00:00
+1797433200.500000,frame,100,1,DE,
+sample.bin: 3 valid blocks of 4, session 0x1234ABCD
+# 1797431405.500000 session: firmware 1, chunk 0, rtc valid
+# 1797431405.670000 dropped 3 records
+# 1797431405.680000 can error: esr 0x00050015, tec 5, rec 0, lec 1 warning bus-off new-errors
+# 1797433200.000000 time set to 2026-12-16 15:00:00
+sample.bin: 3 valid blocks of 4, session 0x1234ABCD

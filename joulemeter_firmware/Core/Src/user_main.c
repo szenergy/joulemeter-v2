@@ -8,6 +8,7 @@
 #include "user_ina229.h"
 #include "user_can.h"
 #include "user_time.h"
+#include "user_logger.h"
 
 #define ENERGY_CAN_ID 0x350U
 
@@ -41,13 +42,7 @@ static void Send_Energy_CAN() {
 	data[7] = tmp_current;
 
 	User_CAN_SendStd(ENERGY_CAN_ID, data, 8);
-}
-
-static void Process_CAN_Rx() {
-	User_CAN_Frame frame;
-	while (User_CAN_Pop(&frame)) {
-		// TODO: hand the frame to the SD card logger, until then it is discarded
-	}
+	User_Logger_LogOwnFrame(ENERGY_CAN_ID, data, 8);
 }
 
 void User_Init() {
@@ -58,6 +53,7 @@ void User_Init() {
 
 	User_INA229_Init();
 	User_CAN_Init();
+	User_Logger_Init();
 
 	// Start main 20hz timer
 	if (HAL_TIM_Base_Start_IT(&htim6) != HAL_OK) User_Error(UERR_TIM_20hz_START_FAIL);
@@ -67,7 +63,7 @@ void User_Init() {
 }
 
 void User_Loop() {
-	Process_CAN_Rx();
+	User_Logger_Poll();
 
 	if (tim_20hz_flag == SET) {
 		tim_20hz_flag = RESET;
@@ -80,7 +76,7 @@ void User_Loop() {
 		User_INA229_Read(interval_us);
 		Send_Energy_CAN();
 	}
-	HAL_PWR_EnterSLEEPMode(PWR_MAINREGULATOR_ON, PWR_SLEEPENTRY_WFI);
+	if (!User_Logger_IsBusy()) HAL_PWR_EnterSLEEPMode(PWR_MAINREGULATOR_ON, PWR_SLEEPENTRY_WFI);
 }
 
 

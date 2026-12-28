@@ -47,6 +47,8 @@ extern SPI_HandleTypeDef hspi1;
 extern SPI_HandleTypeDef hspi2;
 extern SPI_HandleTypeDef hspi3;
 extern TIM_HandleTypeDef htim6;
+extern CRC_HandleTypeDef hcrc;
+extern RNG_HandleTypeDef hrng;
 /* USER CODE END EC */
 
 /* Exported macro ------------------------------------------------------------*/

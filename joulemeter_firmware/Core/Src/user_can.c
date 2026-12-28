@@ -37,6 +37,11 @@ void User_CAN_Init() {
 	};
 	if (HAL_CAN_ConfigFilter(&hcan1, &filter) != HAL_OK) User_Error(UERR_CAN_FILTER_FAIL);
 	if (HAL_CAN_ActivateNotification(&hcan1, CAN_IT_RX_FIFO0_MSG_PENDING) != HAL_OK) User_Error(UERR_CAN_NOTIFY_FAIL);
+	// These only make the hardware latch error events in MSR.ERRI. Without CAN_IT_ERROR no interrupt is
+	// requested, so a broken bus cannot flood the CPU, and User_CAN_TakeErrorStatus polls the latch.
+	if (HAL_CAN_ActivateNotification(&hcan1, CAN_IT_ERROR_WARNING | CAN_IT_ERROR_PASSIVE | CAN_IT_BUSOFF | CAN_IT_LAST_ERROR_CODE) != HAL_OK) {
+		User_Error(UERR_CAN_NOTIFY_FAIL);
+	}
 	if (HAL_CAN_Start(&hcan1) != HAL_OK) User_Error(UERR_CAN_START_FAIL);
 }
 
@@ -101,4 +106,15 @@ void User_CAN_SendStd(uint16_t id, const uint8_t *data, uint8_t dlc) {
 	if (HAL_CAN_AddTxMessage(&hcan1, &header, (uint8_t *)data, &mailbox) != HAL_OK) {
 		User_Error(UERR_CAN_SEND_FAIL);
 	}
+}
+
+bool User_CAN_TakeErrorStatus(uint32_t *esr) {
+	CAN_TypeDef *can = hcan1.Instance;
+	bool latched = (can->MSR & CAN_MSR_ERRI) != 0U;
+	*esr = can->ESR;
+	if (latched) {
+		can->MSR = CAN_MSR_ERRI;	// Write 1 to clear
+		can->ESR = CAN_ESR_LEC;		// LEC = 7 "set by software", so the next bus error shows as a new code
+	}
+	return latched;
 }

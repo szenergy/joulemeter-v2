@@ -35,6 +35,7 @@
 /* Includes ------------------------------------------------------------------*/
 #include <string.h>
 #include "ff_gen_drv.h"
+#include "user_sd.h"
 
 /* Private typedef -----------------------------------------------------------*/
 /* Private define ------------------------------------------------------------*/
@@ -81,7 +82,8 @@ DSTATUS USER_initialize (
 )
 {
   /* USER CODE BEGIN INIT */
-    Stat = STA_NOINIT;
+    if (!User_SD_IsPresent()) Stat = STA_NOINIT | STA_NODISK;
+    else Stat = User_SD_Init() ? 0 : STA_NOINIT;
     return Stat;
   /* USER CODE END INIT */
 }
@@ -96,7 +98,8 @@ DSTATUS USER_status (
 )
 {
   /* USER CODE BEGIN STATUS */
-    Stat = STA_NOINIT;
+    if (!User_SD_IsPresent()) Stat = STA_NOINIT | STA_NODISK;
+    else Stat = User_SD_IsReady() ? 0 : STA_NOINIT;
     return Stat;
   /* USER CODE END STATUS */
 }
@@ -117,7 +120,7 @@ DRESULT USER_read (
 )
 {
   /* USER CODE BEGIN READ */
-    return RES_OK;
+    return User_SD_Read(buff, sector, count) ? RES_OK : RES_ERROR;
   /* USER CODE END READ */
 }
 
@@ -138,8 +141,7 @@ DRESULT USER_write (
 )
 {
   /* USER CODE BEGIN WRITE */
-  /* USER CODE HERE */
-    return RES_OK;
+    return User_SD_Write(buff, sector, count) ? RES_OK : RES_ERROR;
   /* USER CODE END WRITE */
 }
 #endif /* _USE_WRITE == 1 */
@@ -159,8 +161,21 @@ DRESULT USER_ioctl (
 )
 {
   /* USER CODE BEGIN IOCTL */
-    DRESULT res = RES_ERROR;
-    return res;
+    switch (cmd) {
+    case CTRL_SYNC:
+      return User_SD_WaitReady() ? RES_OK : RES_ERROR;
+    case GET_SECTOR_COUNT:
+      *(DWORD *)buff = User_SD_SectorCount();
+      return RES_OK;
+    case GET_SECTOR_SIZE:
+      *(WORD *)buff = USER_SD_SECTOR_SIZE;
+      return RES_OK;
+    case GET_BLOCK_SIZE:
+      *(DWORD *)buff = 1;	// Erase block size unknown
+      return RES_OK;
+    default:
+      return RES_PARERR;
+    }
   /* USER CODE END IOCTL */
 }
 #endif /* _USE_IOCTL == 1 */

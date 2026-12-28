@@ -67,6 +67,20 @@ The `.ioc` pin placement for the three SPI buses is correct. The firmware uses t
       LSE drive is set to `MEDIUMLOW`. A rough AN2867 estimate for the ABS07 gives a gm_crit of about 0.6 µA/V, above the 0.5 µA/V limit for `LOW`. Check that the LSE starts on the real board.
 - [x] **[P1] (.ioc) CAN bus-off recovery is disabled** (`AutoBusOff = DISABLE`). After a bus-off, the node stays silent until reset. Enable it.
 
+### Interrupt priorities
+
+Set in the `.ioc` (NVIC, 4 bits of preemption priority, so they nest):
+
+| Priority | Interrupt | Deadline                                                                                                                                  |
+| -------- | --------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
+| 0        | TIM6      | About 50 ms (one timer period). Its handler takes a few µs, so it delays CAN very little. `User_Time_Us()` also copes with an uncounted overflow |
+| 1        | CAN1 RX0  | About 0.3 ms. The hardware FIFO holds 3 frames, and a frame takes 100–260 µs at 500 kbit/s. Frames lost here cannot be recovered       |
+| 2        | USB       | None for data: until the handler runs, the hardware NAKs the host, which retries. The ST USB handler is the longest one, so the others can interrupt it |
+| 3        | DMA1 ch 2 / 3 (SPI1 RX / TX) | None for data: a late completion only delays the next SD transfer a little                                |
+| 15       | SysTick   | `HAL_GetTick()` is only used from the main loop                                                                                           |
+
+The handlers share no data with each other. Each ring buffer has one interrupt writing and the main loop reading.
+
 ### Minor / robustness
 
 - [ ] **[P2]** CS is held low permanently. The datasheet allows this (p.7, footnote on tFRM_DLY). But if one SCLK edge is ever lost, the frame alignment is lost for good. Toggling CS around each transaction lets the device resynchronize, and it costs nothing.
@@ -90,8 +104,306 @@ The `.ioc` pin placement for the three SPI buses is correct. The firmware uses t
 
 ## 2. CAN datalogger (SD card)
 
-- [ ] Plan
+### Requirements
+
+- Bus load: at most about 30 messages at 20 Hz, so about **600 frames/s**, about **12 KB/s** of log data (about 45 MB per hour).
+- The card normally **stays in the panel** and is read over USB with the web app. It is still a normal **FAT32** card, so it can be read in a PC when needed.
+  No PC disk check ever runs, so the metadata writes are kept few and in a fail-safe order (see "Metadata safety" below).
+  SDXC cards (64 GB and larger) come formatted as exFAT and must be reformatted to FAT32.
+- At a power cut, losing up to **1 s** of the newest data is acceptable.
+- Logged: received frames, the panel's own energy frames, CAN error events, dropped-frame counts and time-set markers.
+- When the card is full, the **oldest logs are deleted**.
+- With no valid RTC time, logging still runs. The session is marked "time unknown".
+- The joulemeter must keep working whatever the card does. A missing, full or broken card is never a fatal `User_Error`.
+
+### Design
+
+**No FAT writes while logging.** FAT metadata (the FAT tables and directory entries) is where a power cut does real damage. It is written only at the start of a log file:
+
+1. `f_open`, then `f_expand(fp, chunk size, 1)` reserves one contiguous run of clusters, then `f_sync` writes the directory entry with the full size.
+2. From then on, data is written as raw sectors into that run (start sector = `fs->database + (fp->obj.sclust − 2) × fs->csize`). FatFs is not called again until the next file.
+
+The file always has its full reserved size, and the unused tail is not erased (it can hold old deleted data). The block format below is what tells the decoder where the real log ends.
+
+**Block format.** The file is a sequence of 512-byte blocks (one SD sector each):
+
+| Offset | Size | Field                                                               |
+| ------ | ---- | ------------------------------------------------------------------- |
+| 0      | 4    | Magic `"JMLG"`                                                      |
+| 4      | 1    | Format version                                                      |
+| 5      | 1    | Flags                                                               |
+| 6      | 2    | Payload bytes used                                                  |
+| 8      | 4    | Session ID (32-bit random from the RNG at power-up)                 |
+| 12     | 4    | Block sequence number (= block index in the file)                   |
+| 16     | 8    | Base timestamp, µs since power-up (`User_Time_Us`)                  |
+| 24     | 484  | Records                                                             |
+| 508    | 4    | CRC-32/MPEG-2 of bytes 0–507 (the hardware CRC unit at reset settings) |
+
+A block is valid only if the magic, the session ID, the sequence number and the CRC all match. The valid blocks are always a prefix of the file, so the decoder stops at the first invalid one.
+The random session ID rejects old data from deleted files, even when the backup domain (and so any counter) has been lost.
+
+**Records** are type + length + payload, so new types can be added without breaking old decoders. Every payload starts with the timestamp as an `i32` µs offset from the block's base timestamp. It is signed because frames from the RX ring buffer can be older than a record already in the block.
+The exact byte layout is in `user_logfmt.c`.
+
+| Type | Record              | Payload                                                                                          |
+| ---- | ------------------- | ------------------------------------------------------------------------------------------------ |
+| 0x01 | CAN frame           | offset, ID `u32`, DLC, data[DLC]. No IDE or RTR bit: IDs above 0x7FF are extended, and the network sends no RTR frames |
+| 0x02 | Session header      | The only record in block 0 of each file: offset (when the RTC was read), firmware version, chunk index, RTC valid flag, RTC date/time with sub-seconds |
+| 0x03 | CAN error event     | offset, `CAN_ESR` (TEC, REC, last error code, warning / passive / bus-off flags), "new errors" flag. Logged when error events were latched, and when the error state changes |
+| 0x04 | Frames dropped      | offset, number of frames lost since the previous record                                          |
+| 0x05 | Time set            | offset, the new RTC date/time                                                                    |
+
+A CAN frame is at most 19 bytes, so a block holds about 25 frames, about 24 blocks per second at 600 frames/s.
+
+**Write timing.** Records are encoded into a RAM pool of 32 blocks (16 KB, about 1.4 s). Once per second, the current block is closed, even if it is not full, and all the full blocks are written. So a power cut loses at most about 1 s plus one torn block.
+The SD driver writes one block, then polls the card's busy state from the main loop instead of waiting. A card can stay busy for up to 250 ms, and the 20 Hz energy frames must not stall.
+While the driver is busy, the main loop does not enter WFI (otherwise it would only poll at 20 Hz on a quiet bus). That costs energy only during the write window.
+
+**Files.** All files are in the root directory (no subdirectories).
+- With a valid RTC: `log_YYYYMMDD_HHmmss.bin`, the same naming as the existing logs. If the name already exists (two power-ups in the same second), `_2`, `_3`, … is added.
+- Without a valid RTC: `log_notime_NNNNNN.bin`, where `NNNNNN` is one more than the highest number already on the card.
+- These names need long file name support (`_USE_LFN`).
+- Each file is one **chunk of at most 64 MB** (about 1.5 h). A longer session continues in a new file, named with the time that chunk starts. The session header record holds the session ID and chunk index, so the decoder can join the chunks.
+  Small chunks also make `f_expand` succeed on a fragmented card, and they keep the metadata changes small.
+- FAT date and time are set from the RTC (`get_fattime`).
+- Card full: before a chunk is created, the oldest files are deleted until there is room for two chunks. If `f_expand` still fails (for example because of fragmentation), one more file is deleted and it is tried again. The dated names sort by time, so the oldest is the lowest name.
+  `log_notime_*` files are deleted last, lowest number first.
+
+**Power-up and card handling.** The logger is a state machine in the main loop. It starts after the joulemeter is running.
+A session starts only while the car supply is present, or when it is started from the web app (see section 3, "Logging and the power source").
+The blocking FatFs steps (mount, cleanup, create) delay the 20 Hz frames once. Energy is not affected, because the interval is measured. Received frames still reach the block pool: the CAN ring buffer only holds 256 frames (about 0.4 s), so the SD driver keeps draining it into the pool while it waits for the card.
+
+- No card (`SD_CD` high) → wait. Card inserted → initialise and mount.
+- Create the chunk file, write the session header block, then log.
+- Card removed or write error → abandon the file (what was written stays readable), re-initialise, start a new chunk.
+- Trim, once per power-up and after each card insertion, before the first file is created: every log file still at the full chunk size is checked.
+  The valid blocks are a prefix, so the end is found by binary search on raw sectors (one read for a full chunk, about 17 otherwise), and `f_truncate` cuts the file there.
+  A file without a valid session block is deleted.
+
+**CAN errors** are polled, not interrupt-driven. The error-state interrupt sources are enabled in `CAN_IER`, but `CAN_IT_ERROR` is not, so the hardware only latches events in `MSR.ERRI` and no interrupt fires.
+Every 50 ms the logger reads and clears the latch and writes a record if it was set or the error state changed. A broken bus cannot flood the CPU this way.
+After each record the last error code is set to 7 ("set by software"), so the next record shows only new bus errors.
+
+**Metadata safety.** Metadata is written only at power-up and at chunk changes, a few sectors each time. FatFs writes in an order that fails safely for the operations used:
+- Create (`f_open`, `f_expand`, `f_sync`): the FAT chain is written before the directory entry gets its start cluster and size. A cut in between leaves lost clusters (wasted space, no damage).
+- Delete (`f_unlink`): the directory entry is removed before the FAT chain is freed. A cut in between also leaves only lost clusters.
+- Trim (`f_truncate`): the FAT is changed first. The new last cluster is marked end-of-chain, then the rest is freed in chain order, so the freed clusters are never reachable. The size in the directory entry is written last.
+  A cut in between leaves a directory size larger than the chain. FatFs follows the chain, not the size, so no other file is affected. The file is still at the full chunk size, so the next trim pass sees it again and sets the right size.
+- FSINFO's free-cluster count can be wrong after a cut. It is only used to estimate the cleanup, and a failed `f_expand` triggers more cleanup anyway (see "Card full").
+
+**Remaining risk (accepted):**
+- A torn write of a directory sector can damage up to 16 neighbouring directory entries.
+- Each interrupted create, delete or trim leaks up to one chunk (64 MB) of lost clusters, which nothing reclaims.
+
+Both need a power cut in a window of a few tens of milliseconds at power-up or at a chunk change (about once per 1.5 h). The journal below (P2) removes both.
+
+The card's flash itself is a separate risk. Cheap cards can damage *other* sectors of the same flash block when power is lost during a write. Use an **industrial card with power-loss protection** (pSLC), for example from Swissbit, Kingston Industrial or SanDisk Industrial.
+
+**Journal (P2, not planned for now).** Every FatFs operation that changes metadata (create + expand, delete, trim) is one atomic transaction. It is done in the disk I/O layer, below FatFs, so FatFs itself is not changed.
+
+1. Begin: from now on, `disk_write` does not write in place. Each sector is written to the next free slot in `journal.sys`, and a RAM table records target sector → slot. `disk_read` of a sector in the table reads the slot instead, because FatFs re-reads sectors it has written.
+2. FatFs runs the operation and syncs (`f_sync`, `f_close`, or the sync inside `f_unlink`).
+3. Commit: write the journal header: magic, transaction number, entry count, and for each entry the target sector and the CRC-32 of its data, then the CRC-32 of the whole header.
+   The header can span several sectors. Its first sector, which holds the magic and the CRC, is written last, so a torn header is never seen as committed.
+4. Apply: write every sector to its real place.
+5. Done: write the header again, marked as applied.
+
+At power-up, before the filesystem is mounted, the journal header is checked:
+- no valid committed header, or already applied: nothing to do. A cut before step 3 changed nothing in place.
+- committed but not applied: repeat step 4 and step 5. Writing the same sectors again is harmless, so a cut during the repair is also safe.
+
+Details:
+- Size: `journal.sys` is a contiguous preallocated file of **1 MB**: 8 header sectors (up to about 500 entries) and the slots.
+  Creating a 64 MB chunk with 32 KB clusters touches about 38 sectors: 2 × 17 FAT sectors (both FAT copies), 1–2 directory sectors and FSINFO.
+  When the root directory is full, FatFs adds a cluster to it and zero-fills it, which adds one cluster of sectors (64 with 32 KB clusters). Even with 4 KB clusters, a transaction stays under about 300 sectors.
+  Deleting or trimming a chunk touches about as many sectors as creating one. Cleanup deletes one file per transaction.
+- Before mounting, `journal.sys` is found through the root directory, and its start sector is cached in an RTC backup register.
+  The only case this does not cover: a torn write of the directory sector that holds `journal.sys`'s own entry, at the same time as a lost backup domain (flat coin cell).
+- Creating `journal.sys` on a new card is the one unjournaled write. Do the first power-up of a new card on the bench.
+- Order of writes: this relies on the card finishing each write before the busy signal ends. SD cards keep their write cache off unless it is enabled on purpose, and this driver never enables it.
+
+Estimated cost: about 400 lines plus host tests, about 3 KB flash and 4–5 KB RAM, and 50–100 ms more at power-up. No cost while logging.
+
+### Checklist
+
+The ticked items are written and build, but are **not tested on hardware** yet. `make` in `tests/` runs the log format tests and an end-to-end decoder test.
+
+- [x] **[P0] (.ioc)** FatFs: `_FS_MINIMIZE = 0` (needed for `f_unlink`, `f_readdir`, `f_getfree`, `f_truncate`), `_USE_EXPAND = 1`, `_USE_LFN = 1` (static buffer) for the `log_…` names, and `_CODE_PAGE = 437`, because code page 1 (ASCII) works only without LFN.
+- [x] **[P0] (.ioc)** Enable RNG (for the session ID) and CRC (hardware CRC-32).
+- [x] **[P0]** SD card SPI driver `user_sd.c` on `hspi1`, CS PA2, card detect PA3:
+      init at ≤ 400 kHz (CMD0, CMD8, ACMD41, CMD58; SDHC/SDXC, SDSC optional), then full speed. Blocking single-block read and write (for FatFs), and the non-blocking block write with busy polling (for the logger).
+- [x] **[P0]** FatFs glue: `user_diskio.c` (USER CODE blocks) calls `user_sd.c`. `get_fattime` reads the RTC.
+- [x] **[P0]** Log format module `user_logfmt.c`: pure C, no HAL. Block header, CRC (callback, so a software CRC can be used on the host), record encoders. Host unit tests.
+- [x] **[P0]** Logger state machine `user_logger.c`: mount, create the chunk file, raw block writes, 1 s flush, chunk change, card removal and write errors.
+- [x] **[P0]** Connect the inputs: the logger drains the CAN RX ring buffer. `Send_Energy_CAN` logs its own frame. Dropped-frame records come from `User_CAN_GetStats`.
+- [x] **[P1]** CAN error events: polled from `MSR.ERRI` and `CAN_ESR` (see "CAN errors" above). The `.ioc` does not need the CAN1 SCE interrupt.
+- [x] **[P1]** Time-set record from `User_RTC_Set`.
+- [x] **[P1]** Card-full cleanup (delete oldest, retry when `f_expand` fails).
+- [x] **[P1]** Trim at power-up and after card insertion, so short sessions do not keep 64 MB each.
+- [x] **[P1]** Host decoder `tools/jmlog_decode.py` (Python 3, standard library only): log → candump text or CSV (`--csv`), sorted by time.
+      It reimplements the format, so a format change must be made in both `user_logfmt.c` and the decoder. `make` in `tests/` checks that they agree.
+      The web app can still compile `user_logfmt.c` to WASM.
+- [ ] **[P1]** Power-cut test on the bench: switch the supply off at random times (relay, 100+ cycles). Then check that every file decodes, that the data loss is ≤ 1 s, and that a PC disk check finds no errors other than lost clusters.
+- [ ] **[P1]** Buy and test an industrial SD card with power-loss protection, and use it for the power-cut test.
+- [ ] **[P2]** LED status: card missing or error, logging.
+- [ ] **[P2]** Journal `user_journal.c`: begin / commit / apply, redirected reads, and replay at power-up. Pure C over a sector read/write interface, so it can be tested on the host with a simulated disk that "loses power" after every possible write.
+- [ ] **[P2]** Multi-block writes (CMD25), if the card's busy time turns out to be a problem. Multi-block reads and DMA are planned for downloads (section 3).
+- [ ] **[P2]** Check in the schematic whether the card's supply can be switched off (for energy saving when no card is present).
 
 ## 3. USB link and web app
 
-- [ ] Plan
+### Requirements
+
+- Clients: desktop **Chrome, Edge or Opera** on Windows, macOS and Linux, through the Web Serial API. No phones (Web Serial is desktop only).
+  The panel stays a USB CDC serial port, so it needs no driver and can also be opened with a normal terminal.
+- Logs are downloaded both **with the car on** (logging keeps running during the download) and **on the bench** with USB power only.
+  USB alone powers the whole board (U4 LDO → U5 TPS2117 power mux, the car buck has priority), including the CAN transceiver, both INA229s and the SD card. There is no VBUS sense pin.
+- The web app must work **offline** at the track after it was opened once (PWA).
+- Features: list, download and save logs; live CAN traffic and live joulemeter values; set the panel's RTC; export logs as decoded CSV / xlsx (from the car's DBC file), as raw CSV / candump, or as the original `.bin`.
+  Each car has its own DBC. Exports contain **DBC signals only**: the derived columns of the old LabVIEW export (lap and race times, distances, joules, efficiency, …) are calculated afterwards in other tools.
+- The web app is a **standalone app**, separate from the team's log analyser (SZenergy Pro Analyser), but built on the same stack so the same people can maintain both.
+- The log format (`user_logfmt.c`) and the USB protocol (`user_usbproto.c`) are pure C, compiled into the web app's Rust core, so the firmware and the web app cannot drift apart.
+  `tools/jmlog_decode.py` is only a debugging aid until the web app exists.
+
+### USB protocol
+
+**Transport.** USB CDC (virtual COM port). Packets have a small header with the payload length, so file data can go from the SD card into the USB buffer by DMA without the CPU touching the bytes.
+There is no CRC: USB bulk transfers are CRC-checked and retried by the hardware, and the firmware never drops received bytes (see "Flow control").
+
+**Packet** (little-endian):
+
+| Offset | Size | Field                                                                        |
+| ------ | ---- | ---------------------------------------------------------------------------- |
+| 0      | 2    | Sync word `"JM"`                                                             |
+| 2      | 1    | Message type                                                                 |
+| 3      | 1    | Request ID, chosen by the host and copied into the reply. 0 = stream message |
+| 4      | 2    | Payload length, at most 4100 (a `READ_FILE` data packet)                     |
+| 6      | 2    | Bitwise complement of the payload length                                     |
+| 8      | n    | Payload                                                                      |
+
+**Starting clean.** The web app opens the port, sets DTR (`setSignals({ dataTerminalReady: true })`) and sends `HELLO`. On the rising edge of DTR, the panel clears its RX ring, its TX queue and its parser, so each connection starts at a packet boundary.
+If either side sees a bad header (wrong sync word, or the length check does not match), it skips bytes until the next sync word. The panel then replies `ERROR` "framing".
+Requests are small (well under 64 bytes). Only the panel sends large packets.
+
+A reply has the request's type with bit 7 set, or the type `ERROR` with an error code. Unknown types get `ERROR` "unknown type", so old firmware and new web apps can find out what the other side supports.
+`HELLO` returns a protocol version. The web app refuses to work with a different major version.
+
+**Requests** (host → panel):
+
+| Type | Request    | Request payload                    | Reply payload                                                                                     |
+| ---- | ---------- | ---------------------------------- | ------------------------------------------------------------------------------------------------- |
+| 0x01 | HELLO      | none                               | Magic, protocol version, firmware version, MCU unique ID                                          |
+| 0x02 | GET_STATUS | none                               | RTC date/time and `User_Time_Us` read at the same moment, RTC valid flag, car supply present, card state, logger state (idle, logging started by the car supply, logging started by `LOG_START`), current file name and blocks written, card free / total bytes (cached, because `f_getfree` can take seconds), CAN error state |
+| 0x03 | SET_TIME   | date/time                          | none. Calls `User_RTC_Set`, which also writes the time-set record                                 |
+| 0x04 | LIST_FILES | start index                        | Up to N entries: name, size, FAT date/time, "being written" flag. The host repeats with a higher index until it gets no entries |
+| 0x05 | READ_FILE  | name, first block, block count     | A stream of data packets, then an end packet (see "Downloads")                                    |
+| 0x06 | CANCEL     | request ID                         | none. Stops a running `READ_FILE` after the packet in flight                                      |
+| 0x07 | SYNC       | none                               | none. Closes the open log block now, so a read of the current file gets everything up to this moment |
+| 0x08 | STREAM     | bit mask (CAN frames, live values) | none. Streams stop when DTR goes low or the USB is suspended                                      |
+| 0x09 | LOG_START  | none                               | none. Starts a session now, also without the car supply (see "Logging and the power source")     |
+| 0x0A | LOG_STOP   | none                               | none. Ends the current session: flush, trim, close                                                |
+
+**Stream messages** (panel → host, request ID 0):
+
+| Type | Message    | Payload                                                                                                                  |
+| ---- | ---------- | ------------------------------------------------------------------------------------------------------------------------ |
+| 0x40 | CAN_BATCH  | `u64` base timestamp, then records **in the log block format** (CAN frames, CAN errors, frames dropped). Sent at least every 50 ms. The web app parses them with the same `user_logfmt` code as the logs |
+| 0x41 | LIVE       | voltage, current, power, energy (`float`), sent on every joulemeter tick (20 Hz)                                         |
+
+At 600 frames/s, the CAN stream is about 12 KB/s, far below the link speed. Stream packets are sent between the data packets of a download.
+
+**Flow control.** `CDC_Receive_FS` (USER CODE block) copies the packet into an RX ring and arms the endpoint for the next packet only if the ring still has room for one more. Otherwise the main loop arms it after it has processed some data.
+Until then the hardware NAKs the host, which waits. The firmware sends one buffer at a time with `CDC_Transmit_FS`, and `CDC_TransmitCplt_FS` starts the next one. In the other direction, the panel only reads more of the card when a USB buffer is free, so a slow host slows the download down and nothing is lost.
+If the host stops reading, the TX queue fills up. Stream messages are then dropped and counted (and the count is sent as a dropped record when there is room again), and the main loop never waits for USB.
+The web app opens the port with a large `bufferSize` (1 MiB). The default of 255 bytes would limit the download speed.
+
+### Downloads
+
+**Pipeline.** `READ_FILE` streams the requested blocks without a round trip per packet:
+
+1. The panel checks the name, finds the file's start sector (log files are contiguous, `f_expand`), and limits the range to the blocks that exist. For the file being written, that is the blocks written so far.
+2. It starts a **multi-block read** (CMD18) at the first sector. The card then sends one sector after the other, and its access delay is paid only once.
+3. Each sector's 512 data bytes go by **DMA** straight into a USB buffer, after the 8-byte packet header and a `u32` block index. One data packet holds 8 blocks (4 KB).
+4. There are **two such buffers**: while one is sent over USB, the other fills from the card. When neither is free, the panel waits before it reads the next sector.
+   The card only sends while the MCU clocks SPI1, so it simply waits too, with CS held low (nothing else uses SPI1). Ending the read with CMD12 instead would pay the access delay again for every pause.
+5. At the end of the range, or on `CANCEL`, the read is stopped with CMD12, and an end packet gives the result: complete, cancelled, or the error.
+
+The CPU only polls for each sector's start token and starts the DMA. FatFs is not called during the download. Reading raw sectors also works when a directory size is larger than the chain after an interrupted trim.
+
+**With the logger running:** downloads are usually done on the bench on USB power, where the logger is idle (see "Logging and the power source"). This path must be correct, but it does not need to be fast.
+- The logger has priority on the card. When it has a block to write, the read is stopped with CMD12 at the next sector boundary, the block is written, and the read continues with a new CMD18.
+  That happens about 24 times per second at full bus load, and each costs a few ms (the card's write busy time and one access delay), so a download is about 5–10% slower while logging.
+- The read runs in the main loop as a small state machine, so the 20 Hz energy frames, the CAN ring and the logger keep their timing. The main loop does not enter WFI while a download runs.
+- `LIST_FILES` reports the size written so far for the file being written, instead of its 64 MB reservation. `SYNC` makes the last second available at once.
+
+**Speed.** SPI1 runs at 8 Mbit/s, the fastest with the 16 MHz clock (1 MB/s on the wire). USB full speed also gives about 1 MB/s for CDC in practice. With the pipeline, expect about 0.8–0.9 MB/s:
+a full 64 MB chunk in about 75 s, and a 20-minute session (about 15 MB) in about 20 s.
+A faster system clock would raise the SPI limit, but it costs energy the whole time the car runs, and the USB limit stays. It is only a fallback if the measured speed is far below this.
+
+### Logging and the power source
+
+The panel logs only while the **car supply is present**, or when a session was **started from the web app**. Plugging in USB on the bench does not start a log.
+
+- Car supply present: U1's VBUS (Sys+, the same node that powers the panel from the car) is above 6 V for 200 ms. It is gone when VBUS is below 4 V. The hysteresis and the delay stop a noisy or slowly rising supply from starting many short sessions.
+- A session starts when the car supply appears, or on `LOG_START`. Each session gets a new random session ID and starts a new chunk file.
+- A session started by the car supply ends when the supply goes away while USB keeps the board running. The logger flushes the pool, trims the file at once and waits. So switching the car off with a laptop connected is a clean stop instead of a power cut.
+- A session started by `LOG_START` runs until `LOG_STOP` or until the panel loses power. If the car supply appears during it, the session just continues.
+- `LOG_STOP` also ends a session started by the car supply. The next session then starts only when the car supply goes away and comes back, or on `LOG_START`.
+- With no car supply and no USB host, the board has no power, so these rules only matter on USB power.
+
+### Web app
+
+- **Stack** (the same as the analyser): React, TypeScript, Vite and bun for the UI, `vite-plugin-pwa` for offline use, and a Rust core compiled to WASM with wasm-pack, running in a web worker.
+  Hosted as a static site on GitHub Pages (Web Serial needs HTTPS), deployed with a `build.sh` like the analyser's.
+  The USB link (Web Serial) runs in the main thread. Log decoding and exports run in the worker, so large files do not freeze the UI.
+- **Rust core** (`webapp/core`): `build.rs` compiles `user_logfmt.c` and `user_usbproto.c` straight from `joulemeter_firmware/Core/Src` with the `cc` crate, and a small safe Rust wrapper calls them.
+  For `wasm32-unknown-unknown` there is no C library: the crate has a stub `string.h` that only declares `memcpy` / `memset` / `memcmp`, and Rust's runtime provides them.
+  Native `cargo test` builds the same C code with the host compiler, so the core is tested without a browser.
+  Build requirements: rustup with the `wasm32-unknown-unknown` target, wasm-pack, bun, and clang plus llvm-ar with the WebAssembly target (Fedora: `dnf install clang llvm`).
+- **Connect:** `navigator.serial.requestPort` with the panel's USB IDs as the filter, then `HELLO` to check that it is really a joulemeter and that the protocol version matches.
+- **Status page:** RTC time compared with the PC's clock, card state, free space, car supply, logging state (and whether the car or the web app started it) with Start / Stop buttons, current file, CAN error state, live joulemeter values.
+  The clock can be set with one button, and optionally automatically on connect when it is off by more than 2 s. The RTC holds the PC's **local** time, the same as the old log names.
+- **Files page:** the list of logs, grouped by session (the chunks of one session share its session ID). Download saves the original `.bin` with the File System Access API, written to disk as it arrives, so large files do not fill the RAM.
+  `.bin` files from a card reader can be opened directly.
+- **Live page:** one row per CAN ID: message name from the DBC, count, rate, last data and the decoded signals (value tables shown as text). It can be paused.
+- **DBC:** parsed in the Rust core with the `can-dbc` crate. Decoding supports Intel and Motorola byte order, signed and unsigned, factor, offset, unit, value tables (`VAL_`) and float signals (`SIG_VALTYPE_`). Extended IDs have bit 31 set in the DBC, which is removed.
+  The user loads a DBC from disk, and the app keeps the loaded DBCs (IndexedDB), so each car's file is chosen once. Nothing is bundled with the app.
+  `tests/samples/SZElectron_2027.dbc` is the test DBC. It also defines the panel's own `JouleMeter` frame (0x350), and it matches `Send_Energy_CAN`.
+- **Exports** (chunks of one session are joined in chunk order):
+  - **Decoded CSV / xlsx**, two layouts the user picks:
+    - **Fixed rate** (default 20 Hz, selectable): one row per time step, each column holding the last received value. Empty until the message is first received. This matches the old export.
+    - **Per frame:** one row per received frame, with that message's signals filled in.
+  - Columns: `Time_[s]` (since the session start), `Date_Time` (when the RTC was valid), then one column per DBC signal, named like the old export: `x<ID in hex>_<signal>_[<unit>]`, for example `x350_JM_Voltage_[V]`.
+  - xlsx: written with the `rust_xlsxwriter` crate. A 1.5 h chunk at 20 Hz is about 100 000 rows and 10 million cells, so check the memory use early.
+    If it builds the whole file in RAM and that is too much, write the sheet XML in parts instead. A second sheet lists the events (CAN errors, dropped frames, time set).
+    Excel allows at most 1 048 576 rows, so the per-frame layout is split over several sheets when it is longer (a full chunk at 600 frames/s is about 3.2 million rows).
+  - **Raw CSV / candump**: the undecoded frames, the same output as `tools/jmlog_decode.py`, so both are checked against `tests/expected_decode.txt`.
+  - **Original `.bin`**, unchanged.
+
+### Checklist
+
+Firmware:
+- [x] **[P0] (.ioc)** USB device strings: manufacturer "SZEnergy", product "Joulemeter v2". Keep ST's VID/PID (0x0483 / 0x5740), and `HELLO` tells the panel apart from other ST serial devices. The serial number string is already the MCU's unique ID.
+      Self-powered: disabled, because the board can run from USB alone. `USBD_MAX_POWER` (100 mA by default) is set in a USER CODE block of `usbd_conf.h` after the current is measured.
+- [x] **[P0] (.ioc)** DMA for SPI1 (RX on DMA1 channel 2, TX on channel 3, byte width, normal mode), interrupts at priority 3.
+- [ ] **[P0]** `user_usbproto.c`: pure C, no HAL. Packet header encode / parse with resync on the sync word, message encoders and parsers. Host unit tests.
+- [ ] **[P0]** `user_sd.c`: the 512-byte data phase of reads and writes by DMA (reads send a constant `0xFF` block from flash). Multi-block read: start (CMD18), next sector into a buffer, stop (CMD12).
+      The logger's non-blocking write starts the DMA and returns, so the CPU can sleep while the block is sent.
+- [ ] **[P0]** `user_usb.c`: RX ring with flow control and TX queue (USER CODE blocks in `usbd_cdc_if.c` call into it), DTR from `CDC_Control_FS` (reset on the rising edge), the request handlers.
+- [ ] **[P0]** `HELLO`, `GET_STATUS`, `SET_TIME`, `LIST_FILES`, `SYNC`. Logger additions: status, current file and blocks written, `Sync`, and a way to tell the reader that a write is waiting.
+- [ ] **[P0]** `READ_FILE` / `CANCEL`: the double-buffered pipeline (see "Downloads"). Measure the speed on USB power. With the logger running, check that the download and the log are both complete.
+- [ ] **[P0]** `STREAM`: the logger passes each frame and event to the USB stream as well as to the block pool. `LIVE` from `User_INA229_Read`.
+- [ ] **[P1]** Logging only while the car supply is present, `LOG_START` / `LOG_STOP`, trim at the end of a session (see "Logging and the power source").
+- [ ] **[P2]** `RESET_ENERGY` (the section 1 item), `DELETE_FILE` (refused for the file being written).
+- [ ] **[P2]** Firmware update from the web app: a request writes a magic value to a backup register and resets, and early boot jumps to the STM32's system bootloader, which speaks USB DFU (WebUSB).
+
+Web app (`webapp/`):
+- [ ] **[P0]** Project setup: React, Vite, TypeScript, bun, PWA, Rust core with wasm-pack in a worker, `build.sh` deployment to GitHub Pages.
+- [ ] **[P0]** `build.rs` with the `cc` crate for `user_logfmt.c` and `user_usbproto.c`, the stub `string.h`, the Rust wrapper. `cargo test` decodes the sample log from `tests/make_sample_log.c` and must match `tests/expected_decode.txt`.
+- [ ] **[P0]** Connect, `HELLO` version check, status page, set clock, start / stop logging.
+- [ ] **[P0]** Files page: list and download `.bin` (with progress, cancel, and the file being written), open local `.bin` files. Port opened with `bufferSize` 1 MiB.
+- [ ] **[P0]** Live page with raw frames, live joulemeter values.
+- [ ] **[P1]** DBC loading (`can-dbc`), signal decoding, per-car DBC selection, decoded live view.
+- [ ] **[P1]** Exports: decoded CSV and xlsx (both layouts), raw CSV / candump, session chunk joining. Tests against `tests/expected_decode.txt` and against a decoded sample with `tests/samples/SZElectron_2027.dbc`.
+- [ ] **[P2]** Plots, live and from logs.
+- [ ] **[P2]** DBC multiplexed signals (`m` / `M`), if a car's DBC uses them.
