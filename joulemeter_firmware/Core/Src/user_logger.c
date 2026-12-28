@@ -5,6 +5,10 @@
  *  full, or at the latest after one second, and closed blocks are written to the
  *  current file as raw sectors. FatFs is only used to create, trim and delete files,
  *  so a power cut while logging cannot damage the filesystem (AGENTS.md section 2).
+ *
+ *  The card is mounted whenever it is present, so USB can read it. A session (and so a
+ *  log file) runs only while the car supply is present, or when it was started over USB
+ *  (AGENTS.md section 3, "Logging and the power source").
  */
 
 #include <string.h>
@@ -15,6 +19,7 @@
 #include "user_rtc.h"
 #include "user_time.h"
 #include "user_main.h"
+#include "user_usb.h"
 #include "fatfs.h"
 
 #define POOL_BLOCKS			32U
@@ -27,6 +32,13 @@
 #define FREE_CHUNKS_WANTED	2U
 #define MAX_EXPAND_DELETES	8U
 
+// The car's system voltage is 45-51 V.
+#define SUPPLY_ON_V			30.0F
+#define SUPPLY_OFF_V		20.0F
+#define SUPPLY_DELAY_US		200000U
+// Until then, records from power-up are kept in case the car supply is confirmed.
+#define BOOT_DECISION_US	500000U
+
 #define NAME_PREFIX			"log_"
 #define NOTIME_PREFIX		"log_notime_"
 #define NOTIME_DIGITS		6U
@@ -38,10 +50,26 @@ _Static_assert((POOL_BLOCKS & (POOL_BLOCKS - 1U)) == 0U, "The pool indexes wrap 
 
 typedef enum {
 	STATE_NO_CARD,
-	STATE_WAIT,
-	STATE_OPEN,
+	STATE_WAIT,			// Then STATE_MOUNT
+	STATE_MOUNT,
+	STATE_IDLE,			// Mounted, no file open
+	STATE_OPEN,			// Create the next chunk file
 	STATE_LOGGING,
+	STATE_CLOSING,		// The session ended: write the rest, then trim the file
 } State;
+
+typedef enum {
+	SESSION_PENDING,	// After power-up, until the car supply is known
+	SESSION_NONE,
+	SESSION_CAR,
+	SESSION_MANUAL,
+} Session;
+
+typedef enum {
+	WRITE_OK,
+	WRITE_FILE_FULL,
+	WRITE_FAILED,
+} Write_Result;
 
 typedef bool (*Add_Fn)(uint8_t *block, uint64_t timestamp_us, const void *arg);
 
@@ -56,6 +84,18 @@ static uint32_t session_id;
 static uint16_t next_chunk_index;
 
 static State state;
+static Session session;
+static bool car_supply;
+static bool car_session_blocked;	// After LOG_STOP, until the car supply goes away
+static bool manual_start_requested;
+static bool supply_was_high;
+static uint64_t supply_stable_since_us;	// 0: between the thresholds
+static uint64_t init_us;
+
+static bool mounted;
+static uint64_t free_bytes;
+static uint64_t total_bytes;
+static char current_name[NAME_LEN];
 static uint32_t wait_start_ms;
 static uint32_t wait_ms;
 static uint32_t file_start_sector;
@@ -76,8 +116,8 @@ static uint32_t Hardware_Crc(const uint8_t *data, uint32_t len) {
 
 static uint32_t New_Session_Id() {
 	uint32_t id;
-	bool ok = HAL_RNG_GenerateRandomNumber(&hrng, &id) == HAL_OK;
-	HAL_RNG_DeInit(&hrng);		// Needed only once, so its clock is stopped
+	bool ok = HAL_RNG_Init(&hrng) == HAL_OK && HAL_RNG_GenerateRandomNumber(&hrng, &id) == HAL_OK;
+	HAL_RNG_DeInit(&hrng);		// Needed once per session, so its clock is stopped
 	if (!ok) id = HAL_GetUIDw0() ^ HAL_GetUIDw1() ^ HAL_GetUIDw2() ^ (uint32_t)User_Time_Us();
 	return id;
 }
@@ -121,8 +161,13 @@ static bool Add_Time_Set(uint8_t *block, uint64_t timestamp_us, const void *arg)
 	return LogFmt_AddTimeSet(block, timestamp_us, arg);
 }
 
+static bool Session_Active() {
+	return session != SESSION_NONE;
+}
+
 // A lost record is counted, and the count is logged before the next record that fits.
 static void Log_Record(Add_Fn add, uint64_t timestamp_us, const void *arg) {
+	if (!Session_Active()) return;
 	if (dropped_unreported > 0U) {
 		if (!Append(Add_Dropped, timestamp_us, &dropped_unreported)) {
 			dropped_unreported++;
@@ -136,11 +181,18 @@ static void Log_Record(Add_Fn add, uint64_t timestamp_us, const void *arg) {
 // Also the SD wait hook, so the small CAN ring buffer keeps draining while FatFs blocks.
 static void Drain_Can_Rx() {
 	uint32_t ring_dropped = User_CAN_GetStats().dropped_buffer_full;
-	dropped_unreported += ring_dropped - ring_dropped_seen;
+	uint32_t new_drops = ring_dropped - ring_dropped_seen;
 	ring_dropped_seen = ring_dropped;
+	if (new_drops > 0U) {
+		if (Session_Active()) dropped_unreported += new_drops;
+		User_USB_StreamDropped(new_drops);
+	}
 
 	User_CAN_Frame frame;
-	while (User_CAN_Pop(&frame)) Log_Record(Add_Can_Frame, frame.timestamp_us, &frame);
+	while (User_CAN_Pop(&frame)) {
+		User_USB_StreamCanFrame(&frame);
+		Log_Record(Add_Can_Frame, frame.timestamp_us, &frame);
+	}
 }
 
 // Logged when error events were latched, and when the warning / passive / bus-off state changes (also back to normal).
@@ -150,11 +202,12 @@ static void Log_Can_Errors(uint64_t now) {
 
 	LogFmt_CanError error;
 	error.new_errors = User_CAN_TakeErrorStatus(&error.esr);
-	uint32_t state = error.esr & (CAN_ESR_EWGF | CAN_ESR_EPVF | CAN_ESR_BOFF);
-	if (!error.new_errors && state == logged_error_state) return;
+	uint32_t error_state = error.esr & (CAN_ESR_EWGF | CAN_ESR_EPVF | CAN_ESR_BOFF);
+	if (!error.new_errors && error_state == logged_error_state) return;
 
-	logged_error_state = state;
+	logged_error_state = error_state;
 	Log_Record(Add_Can_Error, now, &error);
+	User_USB_StreamCanError(now, &error);
 }
 
 static void Flush_Open_Block(uint64_t now) {
@@ -196,7 +249,7 @@ static uint32_t Highest_Notime_Number() {
 	return highest;
 }
 
-static bool Is_Log_Name(const char *name) {
+bool User_Logger_IsLogName(const char *name) {
 	size_t len = strlen(name);
 	return len < NAME_LEN && strncmp(name, NAME_PREFIX, strlen(NAME_PREFIX)) == 0
 		&& len > strlen(NAME_EXTENSION) && strcmp(name + len - strlen(NAME_EXTENSION), NAME_EXTENSION) == 0;
@@ -210,7 +263,7 @@ static bool Find_Oldest_Log(char *oldest) {
 	if (f_opendir(&dir, "") != FR_OK) return false;
 
 	while (f_readdir(&dir, &info) == FR_OK && info.fname[0] != '\0') {
-		if ((info.fattrib & AM_DIR) || !Is_Log_Name(info.fname)) continue;
+		if ((info.fattrib & AM_DIR) || !User_Logger_IsLogName(info.fname)) continue;
 		if (!found || strcmp(info.fname, oldest) < 0) {
 			strcpy(oldest, info.fname);
 			found = true;
@@ -225,11 +278,20 @@ static bool Delete_Oldest_Log() {
 	return Find_Oldest_Log(name) && f_unlink(name) == FR_OK;
 }
 
-static bool Has_Room() {
+// Slow only the first time after a mount with an invalid FSINFO sector; then FatFs keeps the count.
+static bool Update_Free_Space() {
 	DWORD free_clusters;
 	FATFS *fs;
-	if (f_getfree("", &free_clusters, &fs) != FR_OK) return true;	// Unknown: f_expand decides
-	return (uint64_t)free_clusters * fs->csize * USER_SD_SECTOR_SIZE >= (uint64_t)FREE_CHUNKS_WANTED * CHUNK_BYTES;
+	if (f_getfree("", &free_clusters, &fs) != FR_OK) return false;
+	uint64_t cluster_bytes = (uint64_t)fs->csize * USER_SD_SECTOR_SIZE;
+	free_bytes = free_clusters * cluster_bytes;
+	total_bytes = (fs->n_fatent - 2U) * cluster_bytes;
+	return true;
+}
+
+static bool Has_Room() {
+	if (!Update_Free_Space()) return true;	// Unknown: f_expand decides
+	return free_bytes >= (uint64_t)FREE_CHUNKS_WANTED * CHUNK_BYTES;
 }
 
 static void Make_Room() {
@@ -283,7 +345,7 @@ static void Trim_Logs() {
 	if (f_opendir(&dir, "") != FR_OK) return;
 
 	while (f_readdir(&dir, &info) == FR_OK && info.fname[0] != '\0') {
-		if (!(info.fattrib & AM_DIR) && Is_Log_Name(info.fname) && info.fsize == CHUNK_BYTES) Trim_Log(info.fname);
+		if (!(info.fattrib & AM_DIR) && User_Logger_IsLogName(info.fname) && info.fsize == CHUNK_BYTES) Trim_Log(info.fname);
 	}
 	f_closedir(&dir);
 }
@@ -333,16 +395,23 @@ static void To_LogFmt_DateTime(const User_RTC_DateTime *in, LogFmt_DateTime *out
 	out->subsec_den = in->subsec_den;
 }
 
-// Blocking: creates the next chunk file and writes its session block.
-static bool Open_File() {
-	// Forcing the mount re-initialises the card, also after it was swapped.
+// Blocking. Forcing the mount re-initialises the card, also after it was swapped.
+static bool Mount() {
+	mounted = false;
 	if (f_mount(&USERFatFS, USERPath, 1) != FR_OK) return false;
 
-	// Trimming needs a moment when no file of this session is being written.
+	// Trimming needs a moment when no log file is being written.
 	if (trim_pending) {
 		Trim_Logs();
 		trim_pending = false;
 	}
+	Update_Free_Space();
+	mounted = true;
+	return true;
+}
+
+// Blocking: creates the next chunk file and writes its session block.
+static bool Open_File() {
 	Make_Room();
 
 	bool rtc_valid = User_RTC_IsValid();
@@ -368,20 +437,33 @@ static bool Open_File() {
 	if (f_close(&USERFile) != FR_OK) return false;	// Writes the directory entry with the full size
 	file_start_sector = USERFatFS.database + (first_cluster - 2U) * USERFatFS.csize;
 
-	LogFmt_Session session = {
+	LogFmt_Session header = {
 		.firmware_version = USER_FIRMWARE_VERSION,
 		.chunk_index = next_chunk_index,
 		.rtc_valid = rtc_valid,
 	};
-	To_LogFmt_DateTime(&dt, &session.rtc);
+	To_LogFmt_DateTime(&dt, &header.rtc);
 	LogFmt_BlockInit(session_block, session_id, rtc_read_us);
-	LogFmt_AddSession(session_block, rtc_read_us, &session);
+	LogFmt_AddSession(session_block, rtc_read_us, &header);
 	LogFmt_BlockSeal(session_block, 0, Hardware_Crc);
 	if (!User_SD_Write(session_block, file_start_sector, 1)) return false;
 
 	file_next_block = 1;
 	next_chunk_index++;
+	strcpy(current_name, name);
+	Update_Free_Space();
 	return true;
+}
+
+// The session is over, so the file is cut to what was written. A power cut before this
+// leaves it at the full size, and the next trim pass cuts it.
+static void Close_File() {
+	if (f_open(&USERFile, current_name, FA_WRITE) == FR_OK) {
+		if (f_lseek(&USERFile, (FSIZE_t)file_next_block * LOGFMT_BLOCK_SIZE) == FR_OK) f_truncate(&USERFile);
+		f_close(&USERFile);
+	}
+	current_name[0] = '\0';
+	Update_Free_Space();
 }
 
 static void Start_Wait(uint32_t ms) {
@@ -390,46 +472,137 @@ static void Start_Wait(uint32_t ms) {
 	wait_ms = ms;
 }
 
-// What was written so far stays readable. Unwritten blocks go to the next file.
+// What was written so far stays readable, and the next trim pass cuts the file.
+// Unwritten blocks go to the next file. The card is mounted again first.
 static void Abandon_File() {
 	write_in_flight = false;
+	mounted = false;
+	trim_pending = true;
+	current_name[0] = '\0';
 	Start_Wait(RETRY_INTERVAL_MS);
 }
 
-static void Write_Closed_Blocks() {
+static void Discard_Pool() {
+	pool_tail = pool_head;
+	open_block_started = false;
+	dropped_unreported = 0;
+}
+
+static Write_Result Write_Closed_Blocks() {
 	if (write_in_flight) {
-		User_SD_WriteState result = User_SD_WritePoll();
-		if (result == USER_SD_WRITE_BUSY) return;
+		User_SD_State result = User_SD_WritePoll();
+		if (result == USER_SD_BUSY) return WRITE_OK;
 
 		write_in_flight = false;
-		if (result == USER_SD_WRITE_ERROR) {
-			Abandon_File();
-			return;
-		}
+		if (result == USER_SD_ERROR) return WRITE_FAILED;
 		pool_tail++;
 		file_next_block++;
 	}
 
-	if (file_next_block >= CHUNK_BLOCKS) {
-		state = STATE_OPEN;
-		return;
-	}
-	if (pool_tail == pool_head) return;
+	if (file_next_block >= CHUNK_BLOCKS) return WRITE_FILE_FULL;
+	if (pool_tail == pool_head) return WRITE_OK;
 
 	uint8_t *block = pool[pool_tail % POOL_BLOCKS];
 	LogFmt_BlockSeal(block, file_next_block, Hardware_Crc);
-	if (!User_SD_WriteStart(block, file_start_sector + file_next_block)) {
+	if (!User_SD_WriteStart(block, file_start_sector + file_next_block)) return WRITE_FAILED;
+	write_in_flight = true;
+	return WRITE_OK;
+}
+
+static void Start_Session(Session mode, uint64_t now) {
+	if (session == SESSION_NONE) {
+		Discard_Pool();
+		session_id = New_Session_Id();
+		next_chunk_index = 0;
+		logged_error_state = 0;		// So a CAN error state that is already present is logged
+		last_flush_us = now;
+	}
+	session = mode;		// A pending session keeps its records from power-up
+}
+
+static void End_Session(uint64_t now) {
+	if (session == SESSION_NONE) return;
+	Flush_Open_Block(now);
+	session = SESSION_NONE;
+	if (state == STATE_LOGGING) state = STATE_CLOSING;
+	else if (state != STATE_CLOSING) Discard_Pool();
+}
+
+// A failed sensor read gives 0 V, so the supply must also stay low for a while to count as gone.
+static void Update_Car_Supply(float volts, uint64_t now) {
+	bool high = volts > SUPPLY_ON_V;
+	bool low = volts < SUPPLY_OFF_V;
+	if (!high && !low) {
+		supply_stable_since_us = 0;
+		return;
+	}
+	if (supply_stable_since_us == 0U || high != supply_was_high) {
+		supply_stable_since_us = now;
+		supply_was_high = high;
+	}
+	if (now - supply_stable_since_us < SUPPLY_DELAY_US) return;
+
+	car_supply = high;
+	if (low) car_session_blocked = false;
+}
+
+static void Update_Session(uint64_t now) {
+	switch (session) {
+	case SESSION_PENDING:
+		if (manual_start_requested) session = SESSION_MANUAL;
+		else if (car_supply) session = SESSION_CAR;
+		else if (now - init_us >= BOOT_DECISION_US) {
+			session = SESSION_NONE;
+			Discard_Pool();
+		}
+		break;
+	case SESSION_NONE:
+		// A new session waits until the last one's file is closed.
+		if (state == STATE_CLOSING) break;
+		if (manual_start_requested) Start_Session(SESSION_MANUAL, now);
+		else if (car_supply && !car_session_blocked) Start_Session(SESSION_CAR, now);
+		break;
+	case SESSION_CAR:
+		if (!car_supply) End_Session(now);
+		break;
+	case SESSION_MANUAL:
+		break;
+	}
+	if (session != SESSION_NONE) manual_start_requested = false;	// Also when already logging
+}
+
+static void Logging_Step() {
+	Write_Result result = Write_Closed_Blocks();
+	if (result == WRITE_FAILED) {
+		Abandon_File();
+	} else if (result == WRITE_FILE_FULL) {
+		current_name[0] = '\0';	// Complete at its full size, so it needs no trim
+		state = STATE_OPEN;
+	}
+}
+
+static void Closing_Step() {
+	Write_Result result = Write_Closed_Blocks();
+	if (result == WRITE_FAILED) {
+		Discard_Pool();
 		Abandon_File();
 		return;
 	}
-	write_in_flight = true;
+	// Blocks that no longer fit after a full chunk are dropped: the session is over.
+	if (result == WRITE_FILE_FULL || (!write_in_flight && pool_tail == pool_head)) {
+		Discard_Pool();
+		Close_File();
+		state = STATE_IDLE;
+	}
 }
 
 void User_Logger_Init() {
 	session_id = New_Session_Id();
+	session = SESSION_PENDING;
 	ring_dropped_seen = User_CAN_GetStats().dropped_buffer_full;
-	last_flush_us = User_Time_Us();
-	state = STATE_OPEN;
+	init_us = User_Time_Us();
+	last_flush_us = init_us;
+	state = STATE_NO_CARD;
 	trim_pending = true;
 	User_SD_SetWaitHook(Drain_Can_Rx);
 }
@@ -444,10 +617,14 @@ void User_Logger_Poll() {
 	}
 
 	Log_Can_Errors(now);
+	Update_Session(now);
 
 	if (!User_SD_IsPresent()) {
+		if (state == STATE_CLOSING) Discard_Pool();
 		write_in_flight = false;
+		mounted = false;
 		trim_pending = true;
+		current_name[0] = '\0';
 		state = STATE_NO_CARD;
 		return;
 	}
@@ -457,16 +634,73 @@ void User_Logger_Poll() {
 		Start_Wait(CARD_SETTLE_MS);
 		break;
 	case STATE_WAIT:
-		if (HAL_GetTick() - wait_start_ms >= wait_ms) state = STATE_OPEN;
+		if (HAL_GetTick() - wait_start_ms >= wait_ms) state = STATE_MOUNT;
 		break;
-	case STATE_OPEN:
-		if (Open_File()) state = STATE_LOGGING;
+	case STATE_MOUNT:
+		if (Mount()) state = STATE_IDLE;
 		else Start_Wait(RETRY_INTERVAL_MS);
 		break;
+	case STATE_IDLE:
+		if (!User_SD_IsReady()) {		// A USB read failed, for example
+			mounted = false;
+			Start_Wait(RETRY_INTERVAL_MS);
+		} else if (session == SESSION_CAR || session == SESSION_MANUAL) {
+			state = STATE_OPEN;
+		}
+		break;
+	case STATE_OPEN:
+		if (!Session_Active()) state = STATE_IDLE;
+		else if (session != SESSION_PENDING) {
+			if (Open_File()) state = STATE_LOGGING;
+			else Abandon_File();
+		}
+		break;
 	case STATE_LOGGING:
-		Write_Closed_Blocks();
+		Logging_Step();
+		break;
+	case STATE_CLOSING:
+		Closing_Step();
 		break;
 	}
+}
+
+void User_Logger_SetSupplyVoltage(float volts) {
+	Update_Car_Supply(volts, User_Time_Us());
+}
+
+void User_Logger_Start() {
+	manual_start_requested = true;
+}
+
+void User_Logger_Stop() {
+	manual_start_requested = false;
+	car_session_blocked = true;		// Cleared when the car supply goes away
+	End_Session(User_Time_Us());
+}
+
+void User_Logger_Sync() {
+	Flush_Open_Block(User_Time_Us());
+}
+
+void User_Logger_GetStatus(User_Logger_Status *status) {
+	status->car_supply = car_supply;
+	status->card_present = User_SD_IsPresent();
+	status->card_mounted = mounted;
+	status->session = session == SESSION_CAR ? USER_LOGGER_CAR : session == SESSION_MANUAL ? USER_LOGGER_MANUAL : USER_LOGGER_IDLE;
+	status->file_name = current_name;
+	status->file_blocks = current_name[0] != '\0' ? file_next_block : 0U;
+	status->free_bytes = free_bytes;
+	status->total_bytes = total_bytes;
+}
+
+bool User_Logger_IsMounted() {
+	return mounted && User_SD_IsReady();
+}
+
+bool User_Logger_IsCurrentFile(const char *name, uint32_t *blocks_written) {
+	if (current_name[0] == '\0' || strcmp(name, current_name) != 0) return false;
+	*blocks_written = file_next_block;
+	return true;
 }
 
 void User_Logger_LogOwnFrame(uint16_t id, const uint8_t *data, uint8_t dlc) {
@@ -476,6 +710,7 @@ void User_Logger_LogOwnFrame(uint16_t id, const uint8_t *data, uint8_t dlc) {
 		.dlc = dlc > 8U ? 8U : dlc,
 	};
 	memcpy(frame.data, data, frame.dlc);
+	User_USB_StreamCanFrame(&frame);
 	Log_Record(Add_Can_Frame, frame.timestamp_us, &frame);
 }
 
@@ -490,5 +725,5 @@ void User_Logger_LogTimeSet() {
 }
 
 bool User_Logger_IsBusy() {
-	return state == STATE_LOGGING && (write_in_flight || pool_tail != pool_head);
+	return (state == STATE_LOGGING || state == STATE_CLOSING) && (write_in_flight || pool_tail != pool_head);
 }

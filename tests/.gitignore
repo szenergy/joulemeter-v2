@@ -3,3 +3,4 @@ make_sample_log
 sample.bin
 decoded.txt
 decoded_events.txt
+test_usbproto

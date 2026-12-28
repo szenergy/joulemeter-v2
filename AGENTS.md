@@ -344,7 +344,12 @@ A faster system clock would raise the SPI limit, but it costs energy the whole t
 
 The panel logs only while the **car supply is present**, or when a session was **started from the web app**. Plugging in USB on the bench does not start a log.
 
-- Car supply present: U1's VBUS (Sys+, the same node that powers the panel from the car) is above 6 V for 200 ms. It is gone when VBUS is below 4 V. The hysteresis and the delay stop a noisy or slowly rising supply from starting many short sessions.
+- Car supply present: the system voltage (45–51 V in the car) is above 30 V for 200 ms. It is gone when it is below 20 V for 200 ms.
+  It is measured on U1's VBUS input (Sys+, the same node that powers the panel from the car). This is not the INA229's own 3.3 V supply pin (VS), which is also powered from USB.
+  The hysteresis and the delays stop a noisy or slowly rising supply from starting many short sessions, and a single failed sensor read (0 V) from ending one.
+  The thresholds are far above 0 V, so a session ends soon after the car is switched off, even when capacitors on Sys+ drain slowly. A 12 V or 24 V bench supply does not start a session: use `LOG_START`.
+  The firmware uses the load voltage, which is within 0.3 V of U1's VBUS even at full current.
+  At power-up the records are kept for up to 500 ms, until the car supply is confirmed. So a car session starts with the first frames after power-up, and a USB-only power-up logs nothing.
 - A session starts when the car supply appears, or on `LOG_START`. Each session gets a new random session ID and starts a new chunk file.
 - A session started by the car supply ends when the supply goes away while USB keeps the board running. The logger flushes the pool, trims the file at once and waits. So switching the car off with a laptop connected is a clean stop instead of a power cut.
 - A session started by `LOG_START` runs until `LOG_STOP` or until the panel loses power. If the car supply appears during it, the session just continues.
@@ -382,18 +387,21 @@ The panel logs only while the **car supply is present**, or when a session was *
 
 ### Checklist
 
-Firmware:
+Firmware (the ticked code items are written and build, but are **not tested on hardware** yet):
 - [x] **[P0] (.ioc)** USB device strings: manufacturer "SZEnergy", product "Joulemeter v2". Keep ST's VID/PID (0x0483 / 0x5740), and `HELLO` tells the panel apart from other ST serial devices. The serial number string is already the MCU's unique ID.
       Self-powered: disabled, because the board can run from USB alone. `USBD_MAX_POWER` (100 mA by default) is set in a USER CODE block of `usbd_conf.h` after the current is measured.
 - [x] **[P0] (.ioc)** DMA for SPI1 (RX on DMA1 channel 2, TX on channel 3, byte width, normal mode), interrupts at priority 3.
-- [ ] **[P0]** `user_usbproto.c`: pure C, no HAL. Packet header encode / parse with resync on the sync word, message encoders and parsers. Host unit tests.
-- [ ] **[P0]** `user_sd.c`: the 512-byte data phase of reads and writes by DMA (reads send a constant `0xFF` block from flash). Multi-block read: start (CMD18), next sector into a buffer, stop (CMD12).
+- [x] **[P0]** `user_usbproto.c`: pure C, no HAL. Packet header encode / parse with resync on the sync word, message encoders and parsers. Host unit tests.
+- [x] **[P0]** `user_sd.c`: the 512-byte data phase of reads and writes by DMA (reads send a constant `0xFF` block from flash). Multi-block read: start (CMD18), next sector into a buffer, stop (CMD12).
       The logger's non-blocking write starts the DMA and returns, so the CPU can sleep while the block is sent.
-- [ ] **[P0]** `user_usb.c`: RX ring with flow control and TX queue (USER CODE blocks in `usbd_cdc_if.c` call into it), DTR from `CDC_Control_FS` (reset on the rising edge), the request handlers.
-- [ ] **[P0]** `HELLO`, `GET_STATUS`, `SET_TIME`, `LIST_FILES`, `SYNC`. Logger additions: status, current file and blocks written, `Sync`, and a way to tell the reader that a write is waiting.
-- [ ] **[P0]** `READ_FILE` / `CANCEL`: the double-buffered pipeline (see "Downloads"). Measure the speed on USB power. With the logger running, check that the download and the log are both complete.
-- [ ] **[P0]** `STREAM`: the logger passes each frame and event to the USB stream as well as to the block pool. `LIVE` from `User_INA229_Read`.
-- [ ] **[P1]** Logging only while the car supply is present, `LOG_START` / `LOG_STOP`, trim at the end of a session (see "Logging and the power source").
+      Any other SD call first ends a running multi-block read or finishes a running write, so the USB requests can use FatFs at any time.
+- [x] **[P0]** `user_usb.c`: RX ring with flow control and TX queue (USER CODE blocks in `usbd_cdc_if.c` call into it), DTR from `CDC_Control_FS` (reset on the rising edge), the request handlers.
+- [x] **[P0]** `HELLO`, `GET_STATUS`, `SET_TIME`, `LIST_FILES`, `SYNC`. Logger additions: status, current file and blocks written, `Sync`, and a way to tell the reader that a write is waiting.
+- [x] **[P0]** `READ_FILE` / `CANCEL`: the double-buffered pipeline (see "Downloads"). Files that are not contiguous are refused (error "fragmented").
+- [ ] **[P0]** Measure the download speed on USB power. With the logger running, check that the download and the log are both complete.
+- [ ] **[P0]** Check with several cards that pausing a multi-block read between sectors works (see "Downloads", step 4).
+- [x] **[P0]** `STREAM`: the logger passes each frame and event to the USB stream as well as to the block pool. `LIVE` from `User_INA229_Read`.
+- [x] **[P1]** Logging only while the car supply is present, `LOG_START` / `LOG_STOP`, trim at the end of a session (see "Logging and the power source").
 - [ ] **[P2]** `RESET_ENERGY` (the section 1 item), `DELETE_FILE` (refused for the file being written).
 - [ ] **[P2]** Firmware update from the web app: a request writes a magic value to a backup register and resets, and early boot jumps to the STM32's system bootloader, which speaks USB DFU (WebUSB).
 

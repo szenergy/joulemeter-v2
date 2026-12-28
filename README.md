@@ -57,9 +57,11 @@ joulemeter_firmware/          STM32CubeIDE project
 ├── Core/Src/user_main.c      Application: 20 Hz scheduler, CAN setup, energy CAN frame, error handling
 ├── Core/Src/user_ina229.c    Configuration and reading of the two INA229s, power/energy integration
 ├── Core/Src/user_can.c       CAN RX interrupt and timestamped ring buffer, CAN TX
-├── Core/Src/user_logger.c    SD card logger: block pool, file creation, raw sector writes
+├── Core/Src/user_logger.c    SD card logger: sessions, block pool, file creation, raw sector writes
 ├── Core/Src/user_logfmt.c    Log block and record format (pure C, shared with host tools)
-├── Core/Src/user_sd.c        SD card SPI driver
+├── Core/Src/user_sd.c        SD card SPI driver (DMA, multi-block reads)
+├── Core/Src/user_usb.c       USB link: requests, live streams, file downloads
+├── Core/Src/user_usbproto.c  USB packet format (pure C, shared with the web app)
 ├── INA229/                   Third-party INA229 SPI driver (github.com/neuphil/INA229_driver)
 ├── FATFS/                    Filesystem glue library
 ├── USB_DEVICE/               USB CDC (virtual COM port) device stack

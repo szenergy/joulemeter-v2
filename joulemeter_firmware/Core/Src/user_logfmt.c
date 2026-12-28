@@ -16,11 +16,10 @@
 #define RECORD_HEAD_SIZE	2U		// Type and length
 #define TIMESTAMP_SIZE		4U
 #define CAN_FRAME_FIXED		(TIMESTAMP_SIZE + 4U + 1U)
-#define SESSION_SIZE		(TIMESTAMP_SIZE + 4U + 2U + 1U + DATETIME_SIZE)
+#define SESSION_SIZE		(TIMESTAMP_SIZE + 4U + 2U + 1U + LOGFMT_DATETIME_SIZE)
 #define DROPPED_SIZE		(TIMESTAMP_SIZE + 4U)
 #define CAN_ERROR_SIZE		(TIMESTAMP_SIZE + 4U + 1U)
-#define DATETIME_SIZE		11U
-#define TIME_SET_SIZE		(TIMESTAMP_SIZE + DATETIME_SIZE)
+#define TIME_SET_SIZE		(TIMESTAMP_SIZE + LOGFMT_DATETIME_SIZE)
 
 #define SESSION_FLAG_RTC_VALID	0x01U
 #define CAN_ERROR_FLAG_NEW		0x01U
@@ -102,7 +101,7 @@ bool LogFmt_AddCanFrame(uint8_t *block, uint64_t timestamp_us, uint32_t id, uint
 	return true;
 }
 
-static void Put_DateTime(uint8_t *p, const LogFmt_DateTime *dt) {
+void LogFmt_PutDateTime(uint8_t *p, const LogFmt_DateTime *dt) {
 	Put16(p, dt->year);
 	p[2] = dt->month;
 	p[3] = dt->day;
@@ -113,7 +112,7 @@ static void Put_DateTime(uint8_t *p, const LogFmt_DateTime *dt) {
 	Put16(p + 9, dt->subsec_den);
 }
 
-static void Get_DateTime(const uint8_t *p, LogFmt_DateTime *dt) {
+void LogFmt_GetDateTime(const uint8_t *p, LogFmt_DateTime *dt) {
 	dt->year = Get16(p);
 	dt->month = p[2];
 	dt->day = p[3];
@@ -131,7 +130,7 @@ bool LogFmt_AddSession(uint8_t *block, uint64_t timestamp_us, const LogFmt_Sessi
 	Put32(p, session->firmware_version);
 	Put16(p + 4, session->chunk_index);
 	p[6] = session->rtc_valid ? SESSION_FLAG_RTC_VALID : 0U;
-	Put_DateTime(p + 7, &session->rtc);
+	LogFmt_PutDateTime(p + 7, &session->rtc);
 	return true;
 }
 
@@ -156,7 +155,7 @@ bool LogFmt_AddTimeSet(uint8_t *block, uint64_t timestamp_us, const LogFmt_DateT
 	uint8_t *p = Reserve_Record(block, LOGFMT_REC_TIME_SET, TIME_SET_SIZE, timestamp_us);
 	if (p == NULL) return false;
 
-	Put_DateTime(p, new_time);
+	LogFmt_PutDateTime(p, new_time);
 	return true;
 }
 
@@ -211,7 +210,7 @@ bool LogFmt_ParseSession(const LogFmt_Record *rec, LogFmt_Session *session) {
 	session->firmware_version = Get32(rec->payload);
 	session->chunk_index = Get16(rec->payload + 4);
 	session->rtc_valid = (rec->payload[6] & SESSION_FLAG_RTC_VALID) != 0U;
-	Get_DateTime(rec->payload + 7, &session->rtc);
+	LogFmt_GetDateTime(rec->payload + 7, &session->rtc);
 	return true;
 }
 
@@ -233,6 +232,6 @@ bool LogFmt_ParseCanError(const LogFmt_Record *rec, LogFmt_CanError *error) {
 bool LogFmt_ParseTimeSet(const LogFmt_Record *rec, LogFmt_DateTime *new_time) {
 	if (rec->type != LOGFMT_REC_TIME_SET || rec->length < TIME_SET_SIZE - TIMESTAMP_SIZE) return false;
 
-	Get_DateTime(rec->payload, new_time);
+	LogFmt_GetDateTime(rec->payload, new_time);
 	return true;
 }

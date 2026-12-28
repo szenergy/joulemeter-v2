@@ -9,6 +9,7 @@
 #include "user_can.h"
 #include "user_time.h"
 #include "user_logger.h"
+#include "user_usb.h"
 
 #define ENERGY_CAN_ID 0x350U
 
@@ -54,6 +55,7 @@ void User_Init() {
 	User_INA229_Init();
 	User_CAN_Init();
 	User_Logger_Init();
+	User_USB_Init();
 
 	// Start main 20hz timer
 	if (HAL_TIM_Base_Start_IT(&htim6) != HAL_OK) User_Error(UERR_TIM_20hz_START_FAIL);
@@ -64,6 +66,7 @@ void User_Init() {
 
 void User_Loop() {
 	User_Logger_Poll();
+	User_USB_Poll();
 
 	if (tim_20hz_flag == SET) {
 		tim_20hz_flag = RESET;
@@ -74,9 +77,13 @@ void User_Loop() {
 		last_measurement_us = now;
 
 		User_INA229_Read(interval_us);
+		// Within 0.3 V of the supply input even at full current, close enough for the thresholds
+		User_Logger_SetSupplyVoltage(INA229_Measurements.load_voltage);
+		User_USB_StreamLive(now, INA229_Measurements.load_voltage, INA229_Measurements.current,
+				INA229_Measurements.power, INA229_Measurements.energy);
 		Send_Energy_CAN();
 	}
-	if (!User_Logger_IsBusy()) HAL_PWR_EnterSLEEPMode(PWR_MAINREGULATOR_ON, PWR_SLEEPENTRY_WFI);
+	if (!User_Logger_IsBusy() && !User_USB_IsBusy()) HAL_PWR_EnterSLEEPMode(PWR_MAINREGULATOR_ON, PWR_SLEEPENTRY_WFI);
 }
 
 

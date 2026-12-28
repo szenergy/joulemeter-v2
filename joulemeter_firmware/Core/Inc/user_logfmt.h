@@ -37,6 +37,12 @@ typedef struct {
 	uint16_t subsec_den;
 } LogFmt_DateTime;
 
+#define LOGFMT_DATETIME_SIZE	11U
+
+// Also used by the USB protocol, so both store a date/time the same way.
+void LogFmt_PutDateTime(uint8_t *p, const LogFmt_DateTime *dt);
+void LogFmt_GetDateTime(const uint8_t *p, LogFmt_DateTime *dt);
+
 typedef struct {
 	uint32_t firmware_version;
 	uint16_t chunk_index;
