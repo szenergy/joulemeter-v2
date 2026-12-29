@@ -2,7 +2,8 @@
  * user_usbproto.h
  *
  *  USB protocol between the panel and the web app (AGENTS.md section 3). Pure C without
- *  HAL, so the web app's core and the unit tests use the same code. All fields are little-endian.
+ *  HAL, so the host unit tests use the same code. All fields are little-endian.
+ *  The web app has a TypeScript port, so a change here must be made there too.
  *
  *  Each packet is an 8-byte header and a payload. A reply has the request's type with
  *  USBPROTO_REPLY set, or the type USBPROTO_ERROR, and the request's ID.
@@ -32,7 +33,7 @@
 #define USBPROTO_MAX_PAYLOAD			(USBPROTO_READ_DATA_OFFSET + USBPROTO_READ_BLOCKS_PER_PACKET * USBPROTO_READ_BLOCK_SIZE)
 
 // Payload sizes, so a sender can check for room before it writes
-#define USBPROTO_LIST_ENTRY_SIZE		(USBPROTO_NAME_MAX + 1U + 9U)
+#define USBPROTO_LIST_ENTRY_SIZE		(USBPROTO_NAME_MAX + 1U + 15U)
 #define USBPROTO_LIST_MAX_PAYLOAD		(1U + USBPROTO_LIST_MAX_ENTRIES * USBPROTO_LIST_ENTRY_SIZE)
 #define USBPROTO_READ_END_SIZE			5U
 #define USBPROTO_ERROR_SIZE				2U
@@ -85,6 +86,7 @@ typedef enum {
 	USBPROTO_READ_COMPLETE,
 	USBPROTO_READ_CANCELLED,
 	USBPROTO_READ_IO_ERROR,
+	USBPROTO_READ_FILE_DELETED,		// Deleted by the logger to make room for a new file
 } UsbProto_ReadResult;
 
 typedef struct {
@@ -114,6 +116,7 @@ typedef struct {
 	uint64_t card_free_bytes;
 	uint64_t card_total_bytes;
 	uint32_t can_esr;
+	bool car_session_blocked;		// LOG_STOP: no logging until the car supply goes away and comes back
 } UsbProto_Status;
 
 typedef struct {
@@ -122,6 +125,9 @@ typedef struct {
 	uint16_t fat_date;
 	uint16_t fat_time;
 	bool being_written;
+	bool session_known;				// False if the file's first block is not valid
+	uint32_t session_id;			// The files of one session have the same ID
+	uint16_t chunk_index;
 } UsbProto_FileEntry;
 
 typedef struct {

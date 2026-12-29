@@ -25,6 +25,9 @@ void User_USB_StreamCanError(uint64_t timestamp_us, const LogFmt_CanError *error
 void User_USB_StreamDropped(uint32_t count);
 void User_USB_StreamLive(uint64_t time_us, float voltage, float current, float power, float energy);
 
+// Called by the logger before it deletes a file. Ends a download of that file.
+void User_USB_OnFileDelete(const char *name);
+
 // Called from the USB interrupt by usbd_cdc_if.c
 void User_USB_OnConnect();
 // Returns true if the endpoint can take the next packet now. Otherwise User_USB_Poll arms it later.

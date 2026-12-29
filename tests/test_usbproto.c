@@ -131,6 +131,7 @@ static void Test_Hello_And_Status_Round_Trip() {
 		.card_free_bytes = 30000000000ULL,
 		.card_total_bytes = 31000000000ULL,
 		.can_esr = 0x00050015U,
+		.car_session_blocked = true,
 	};
 	packet.length = UsbProto_PutStatus(buf, &status);
 	UsbProto_Status out;
@@ -141,7 +142,7 @@ static void Test_Hello_And_Status_Round_Trip() {
 	CHECK(out.card_state == USBPROTO_CARD_READY && out.log_state == USBPROTO_LOG_MANUAL);
 	CHECK(strcmp(out.file_name, status.file_name) == 0 && out.file_blocks == 1234);
 	CHECK(out.card_free_bytes == status.card_free_bytes && out.card_total_bytes == status.card_total_bytes);
-	CHECK(out.can_esr == status.can_esr);
+	CHECK(out.can_esr == status.can_esr && out.car_session_blocked);
 }
 
 static void Test_List_Round_Trip() {
@@ -153,6 +154,9 @@ static void Test_List_Round_Trip() {
 		entries[i].fat_date = (uint16_t)(0x5A00U + i);
 		entries[i].fat_time = (uint16_t)(0x1200U + i);
 		entries[i].being_written = i == 3U;
+		entries[i].session_known = i != 4U;
+		entries[i].session_id = 0xF0000000U + i;
+		entries[i].chunk_index = (uint16_t)(500U + i);
 	}
 	UsbProto_Packet packet = { USBPROTO_LIST_FILES | USBPROTO_REPLY, 4, 0, buf };
 	packet.length = UsbProto_PutList(buf, entries, USBPROTO_LIST_MAX_ENTRIES);
@@ -164,7 +168,8 @@ static void Test_List_Round_Trip() {
 	CHECK(count == USBPROTO_LIST_MAX_ENTRIES);
 	CHECK(strcmp(out[11].name, "log_notime_000011.bin") == 0 && out[11].size == 512U * 11U);
 	CHECK(out[5].fat_date == 0x5A05U && out[5].fat_time == 0x1205U);
-	CHECK(out[3].being_written && !out[4].being_written);
+	CHECK(out[3].being_written && !out[4].being_written && out[3].session_known && !out[4].session_known);
+	CHECK(out[11].session_id == 0xF000000BU && out[11].chunk_index == 511U);
 
 	packet.length = UsbProto_PutList(buf, entries, 0);
 	CHECK(UsbProto_ParseList(&packet, out, &count) && count == 0);

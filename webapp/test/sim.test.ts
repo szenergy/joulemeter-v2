@@ -1,0 +1,71 @@
+/** The app's link code against the real firmware code, running in the simulated panel. */
+
+import { afterAll, beforeAll, expect, test } from "bun:test";
+import { SimPanel } from "../dev/sim-panel.ts";
+import type { LogRecord } from "../src/core/logfmt.ts";
+import { CardState, LogState, StreamMask, type Live } from "../src/core/usbproto.ts";
+import { PanelClient } from "../src/link/client.ts";
+import type { PanelPort } from "../src/link/port.ts";
+
+let panel: SimPanel;
+let onData: (bytes: Uint8Array) => void = () => {};
+
+const port: PanelPort = {
+  async open(handler) {
+    onData = handler;
+    panel.send("O");
+  },
+  async write(bytes) {
+    panel.send("D", bytes);
+  },
+  async close() {
+    onData = () => {};
+    panel.send("C");
+  },
+};
+
+async function until(condition: () => boolean | Promise<boolean>, timeoutMs = 5000): Promise<void> {
+  const end = Date.now() + timeoutMs;
+  while (!(await condition())) {
+    if (Date.now() > end) throw new Error("Timed out");
+    await Bun.sleep(50);
+  }
+}
+
+beforeAll(() => {
+  SimPanel.build();
+  panel = SimPanel.start(["--volts", "0", "--no-rtc"], (bytes) => onData(bytes));
+}, 60_000);
+afterAll(() => panel.stop());
+
+test("connect, start logging, stream, set the clock, stop", async () => {
+  const live: Live[] = [];
+  const records: LogRecord[] = [];
+  const client = new PanelClient(port, { onLive: (l) => live.push(l), onCan: (r) => records.push(...r) });
+  const hello = await client.connect();
+  expect(hello.panelId).toBe("111111112222222233333333");
+
+  await until(async () => (await client.getStatus()).cardState === CardState.ready);
+  let status = await client.getStatus();
+  expect(status).toMatchObject({ rtcValid: false, carSupply: false, logState: LogState.idle, fileName: "" });
+  expect(status.cardFreeBytes).toBeGreaterThan(400e6);
+
+  panel.send("V", "48");
+  await until(async () => (await client.getStatus()).fileName !== "");
+  await client.setStreams(StreamMask.can | StreamMask.live);
+  await until(() => live.length >= 10 && records.length >= 100);
+  await client.setStreams(0);
+  expect(live.at(-1)!.voltage).toBe(48);
+  expect(new Set(records.filter((r) => r.kind === "frame").map((r) => r.id)).has(0x350)).toBe(true);
+
+  await client.setTime({ year: 2027, month: 1, day: 2, hour: 3, minute: 4, second: 5, subsecNum: 0, subsecDen: 1 });
+  status = await client.getStatus();
+  expect(status).toMatchObject({ rtcValid: true, logState: LogState.car, rtc: { year: 2027, month: 1, day: 2, hour: 3, minute: 4 } });
+
+  await client.stopLogging();
+  await until(async () => (await client.getStatus()).fileName === "");
+  expect(await client.getStatus()).toMatchObject({ logState: LogState.idle, carSessionBlocked: true });
+  const files = await client.listFiles();
+  expect(files).toMatchObject([{ name: "log_notime_000001.bin", beingWritten: false, session: { chunkIndex: 0 } }]);
+  await client.close();
+}, 20_000);

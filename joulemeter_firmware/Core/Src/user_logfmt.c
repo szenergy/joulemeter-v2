@@ -16,7 +16,7 @@
 #define RECORD_HEAD_SIZE	2U		// Type and length
 #define TIMESTAMP_SIZE		4U
 #define CAN_FRAME_FIXED		(TIMESTAMP_SIZE + 4U + 1U)
-#define SESSION_SIZE		(TIMESTAMP_SIZE + 4U + 2U + 1U + LOGFMT_DATETIME_SIZE)
+#define SESSION_SIZE		(TIMESTAMP_SIZE + 4U + 2U + 1U + LOGFMT_DATETIME_SIZE + 12U)
 #define DROPPED_SIZE		(TIMESTAMP_SIZE + 4U)
 #define CAN_ERROR_SIZE		(TIMESTAMP_SIZE + 4U + 1U)
 #define TIME_SET_SIZE		(TIMESTAMP_SIZE + LOGFMT_DATETIME_SIZE)
@@ -131,6 +131,7 @@ bool LogFmt_AddSession(uint8_t *block, uint64_t timestamp_us, const LogFmt_Sessi
 	Put16(p + 4, session->chunk_index);
 	p[6] = session->rtc_valid ? SESSION_FLAG_RTC_VALID : 0U;
 	LogFmt_PutDateTime(p + 7, &session->rtc);
+	for (uint8_t i = 0; i < 3U; i++) Put32(p + 7 + LOGFMT_DATETIME_SIZE + 4U * i, session->uid[i]);
 	return true;
 }
 
@@ -211,6 +212,7 @@ bool LogFmt_ParseSession(const LogFmt_Record *rec, LogFmt_Session *session) {
 	session->chunk_index = Get16(rec->payload + 4);
 	session->rtc_valid = (rec->payload[6] & SESSION_FLAG_RTC_VALID) != 0U;
 	LogFmt_GetDateTime(rec->payload + 7, &session->rtc);
+	for (uint8_t i = 0; i < 3U; i++) session->uid[i] = Get32(rec->payload + 7 + LOGFMT_DATETIME_SIZE + 4U * i);
 	return true;
 }
 

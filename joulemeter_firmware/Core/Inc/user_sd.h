@@ -3,7 +3,8 @@
  *
  *  SD card in SPI mode on hspi1. Blocking sector access for FatFs, a non-blocking
  *  single-block write for the logger, and a non-blocking multi-block read for USB
- *  downloads. Sector data goes by DMA. After any error the card counts as not ready
+ *  downloads. Sector data goes by DMA. Transfers with a CRC error are repeated (not in a
+ *  multi-block read, where the reader must check the data). After any other error the card counts as not ready
  *  until User_SD_Init succeeds again.
  */
 

@@ -275,7 +275,9 @@ static bool Find_Oldest_Log(char *oldest) {
 
 static bool Delete_Oldest_Log() {
 	char name[NAME_LEN];
-	return Find_Oldest_Log(name) && f_unlink(name) == FR_OK;
+	if (!Find_Oldest_Log(name)) return false;
+	User_USB_OnFileDelete(name);
+	return f_unlink(name) == FR_OK;
 }
 
 // Slow only the first time after a mount with an invalid FSINFO sector; then FatFs keeps the count.
@@ -441,6 +443,7 @@ static bool Open_File() {
 		.firmware_version = USER_FIRMWARE_VERSION,
 		.chunk_index = next_chunk_index,
 		.rtc_valid = rtc_valid,
+		.uid = { HAL_GetUIDw0(), HAL_GetUIDw1(), HAL_GetUIDw2() },
 	};
 	To_LogFmt_DateTime(&dt, &header.rtc);
 	LogFmt_BlockInit(session_block, session_id, rtc_read_us);
@@ -691,6 +694,20 @@ void User_Logger_GetStatus(User_Logger_Status *status) {
 	status->file_blocks = current_name[0] != '\0' ? file_next_block : 0U;
 	status->free_bytes = free_bytes;
 	status->total_bytes = total_bytes;
+	status->car_session_blocked = car_session_blocked && car_supply;
+}
+
+bool User_Logger_ReadSession(uint32_t start_sector, uint32_t *id, uint16_t *chunk_index) {
+	if (!User_SD_Read(session_block, start_sector, 1)) return false;
+	*id = LogFmt_BlockSessionId(session_block);
+	if (!LogFmt_BlockIsValid(session_block, *id, 0, Hardware_Crc)) return false;
+
+	uint16_t pos = 0;
+	LogFmt_Record rec;
+	LogFmt_Session header;
+	if (!LogFmt_NextRecord(session_block, &pos, &rec) || !LogFmt_ParseSession(&rec, &header)) return false;
+	*chunk_index = header.chunk_index;
+	return true;
 }
 
 bool User_Logger_IsMounted() {

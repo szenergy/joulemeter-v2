@@ -13,7 +13,7 @@
 
 typedef struct {
 	uint64_t timestamp_us;			// Taken when the frame is read from the hardware FIFO, not at reception on the bus
-	uint32_t id;
+	uint32_t id;					// With LOGFMT_ID_EXT set for extended frames
 	uint8_t dlc;
 	uint8_t data[8];
 } User_CAN_Frame;

@@ -36,6 +36,7 @@ typedef struct {
 	uint32_t file_blocks;	// Blocks written to it so far
 	uint64_t free_bytes;	// As of the last mount, create, trim or delete
 	uint64_t total_bytes;
+	bool car_session_blocked;	// The car supply is present, but LOG_STOP ended the session
 } User_Logger_Status;
 
 // The high-side bus voltage, on every joulemeter tick. It decides when a car session starts and ends.
@@ -50,6 +51,8 @@ void User_Logger_GetStatus(User_Logger_Status *status);
 // The card is mounted (USERFatFS) and can be read.
 bool User_Logger_IsMounted();
 bool User_Logger_IsLogName(const char *name);
+// Reads the session ID and chunk index from a log file's first block.
+bool User_Logger_ReadSession(uint32_t start_sector, uint32_t *id, uint16_t *chunk_index);
 // True if name is the file being written. Only blocks below *blocks_written are valid yet.
 bool User_Logger_IsCurrentFile(const char *name, uint32_t *blocks_written);
 

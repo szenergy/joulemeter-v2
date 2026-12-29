@@ -29,6 +29,7 @@
 #define READ_DATA_START		(USBPROTO_HEADER_SIZE + USBPROTO_READ_DATA_OFFSET)
 #define CAN_BATCH_INTERVAL_US	50000U
 #define LINE_STATE_DTR		0x01U
+#define DIR_ENTRY_SIZE		32U
 
 extern USBD_HandleTypeDef hUsbDeviceFS;		// usb_device.c
 
@@ -72,6 +73,7 @@ typedef struct {
 	uint32_t next_block;
 	uint32_t end_block;
 	uint32_t blocks_sent;
+	char name[USBPROTO_NAME_MAX + 1U];
 } Reader;
 
 typedef bool (*Stream_Add_Fn)(uint8_t *block, uint64_t timestamp_us, const void *arg);
@@ -96,6 +98,9 @@ static uint8_t small_append;
 static Read_Buf read_bufs[2];
 static Reader reader;
 static FIL read_file;
+
+static bool sync_waiting;
+static uint8_t sync_request_id;
 
 static Tx_Kind tx_kind;
 static uint8_t tx_index;
@@ -332,6 +337,7 @@ static void Reset_Connection() {
 	UsbProto_ParserReset(&parser);
 	Reader_Abort();
 	Set_Streams(0);
+	sync_waiting = false;
 	for (uint8_t i = 0; i < 2U; i++) {
 		if (!(tx_kind == TX_SMALL && tx_index == i)) small_fill[i] = 0;
 	}
@@ -388,6 +394,7 @@ static void Handle_Status(const UsbProto_Packet *request) {
 	status.card_free_bytes = logger.free_bytes;
 	status.card_total_bytes = logger.total_bytes;
 	status.can_esr = hcan1.Instance->ESR;
+	status.car_session_blocked = logger.car_session_blocked;
 	Reply(request, UsbProto_PutStatus(Small_Payload(), &status));
 }
 
@@ -430,6 +437,47 @@ static void Handle_Set_Time(const UsbProto_Packet *request) {
 	Reply(request, 0);
 }
 
+static uint32_t Cluster_To_Sector(uint32_t cluster) {
+	return USERFatFS.database + (cluster - 2U) * USERFatFS.csize;
+}
+
+// The start cluster from the directory entry that f_readdir just returned, or 0 if it is not certain.
+// FatFs does not give it, and f_open searches the whole directory again for every file.
+static uint32_t Start_Cluster_From_Entry(const DIR *before, const DIR *after, const FILINFO *info) {
+	const FATFS *fs = &USERFatFS;
+	uint32_t cluster_bytes = fs->csize * USER_SD_SECTOR_SIZE;
+	// f_readdir already moved to the next entry, unless this was the last one (sect is 0 then).
+	uint32_t offset = after->sect != 0U ? after->dptr - DIR_ENTRY_SIZE : after->dptr;
+	uint32_t cluster;
+	if (offset / cluster_bytes == after->dptr / cluster_bytes) cluster = after->clust;
+	else if (offset / cluster_bytes == before->dptr / cluster_bytes) cluster = before->clust;
+	else return 0;
+	if (cluster < 2U) return 0;
+
+	static uint8_t sector_buf[USER_SD_SECTOR_SIZE];
+	uint32_t sector = Cluster_To_Sector(cluster) + offset % cluster_bytes / USER_SD_SECTOR_SIZE;
+	const uint8_t *data = fs->win;
+	if (fs->winsect != sector) {
+		if (!User_SD_Read(sector_buf, sector, 1)) return 0;
+		data = sector_buf;
+	}
+	const uint8_t *entry = data + offset % USER_SD_SECTOR_SIZE;
+	uint32_t size, time_and_date;
+	memcpy(&size, entry + 28, sizeof size);
+	memcpy(&time_and_date, entry + 22, sizeof time_and_date);
+	if (size != info->fsize || time_and_date != (((uint32_t)info->fdate << 16) | info->ftime)) return 0;
+	return ((uint32_t)entry[21] << 24) | ((uint32_t)entry[20] << 16) | ((uint32_t)entry[27] << 8) | entry[26];
+}
+
+static uint32_t Start_Cluster(const DIR *before, const DIR *after, const FILINFO *info) {
+	uint32_t cluster = Start_Cluster_From_Entry(before, after, info);
+	if (cluster == 0U && info->fsize > 0U && f_open(&read_file, info->fname, FA_READ) == FR_OK) {
+		cluster = read_file.obj.sclust;
+		f_close(&read_file);
+	}
+	return cluster;
+}
+
 static void Handle_List(const UsbProto_Packet *request) {
 	uint16_t start;
 	if (!UsbProto_ParseListRequest(request, &start)) {
@@ -446,7 +494,9 @@ static void Handle_List(const UsbProto_Packet *request) {
 	uint8_t count = 0;
 	uint16_t index = 0;
 	FILINFO info;
-	while (count < USBPROTO_LIST_MAX_ENTRIES && f_readdir(&dir, &info) == FR_OK && info.fname[0] != '\0') {
+	while (count < USBPROTO_LIST_MAX_ENTRIES) {
+		DIR before = dir;
+		if (f_readdir(&dir, &info) != FR_OK || info.fname[0] == '\0') break;
 		if ((info.fattrib & AM_DIR) || !User_Logger_IsLogName(info.fname) || strlen(info.fname) > USBPROTO_NAME_MAX) continue;
 		if (index++ < start) continue;
 
@@ -458,6 +508,13 @@ static void Handle_List(const UsbProto_Packet *request) {
 		uint32_t written;
 		e->being_written = User_Logger_IsCurrentFile(info.fname, &written);
 		if (e->being_written) e->size = written * USER_SD_SECTOR_SIZE;
+
+		uint32_t cluster = Start_Cluster(&before, &dir, &info);
+		e->session_known = cluster >= 2U && User_Logger_ReadSession(Cluster_To_Sector(cluster), &e->session_id, &e->chunk_index);
+		if (!e->session_known) {
+			e->session_id = 0;
+			e->chunk_index = 0;
+		}
 	}
 	f_closedir(&dir);
 	Reply(request, UsbProto_PutList(Small_Payload(), entries, count));
@@ -488,7 +545,7 @@ static uint8_t Find_File(const char *name, uint32_t *start_sector, uint32_t *blo
 			// After an interrupted trim, the size can be larger than the chain.
 			uint32_t chain_blocks = map[1] * USERFatFS.csize;
 			if (total > chain_blocks) total = chain_blocks;
-			*start_sector = USERFatFS.database + (map[2] - 2U) * USERFatFS.csize;
+			*start_sector = Cluster_To_Sector(map[2]);
 		}
 	}
 	f_close(&read_file);
@@ -522,6 +579,7 @@ static void Handle_Read(const UsbProto_Packet *request) {
 	reader.start_sector = start_sector;
 	reader.next_block = first;
 	reader.end_block = end;
+	strcpy(reader.name, read.name);
 	if (first == end) {
 		reader.ending = true;
 		reader.result = USBPROTO_READ_COMPLETE;
@@ -548,6 +606,23 @@ static void Handle_Stream(const UsbProto_Packet *request) {
 	Reply(request, 0);
 }
 
+// The reply comes when everything is on the card, so a read after it gets all of it.
+static void Handle_Sync(const UsbProto_Packet *request) {
+	if (sync_waiting) {
+		Reply_Error(request->type, request->request_id, USBPROTO_ERR_BUSY);
+		return;
+	}
+	User_Logger_Sync();
+	sync_waiting = true;
+	sync_request_id = request->request_id;
+}
+
+static void Sync_Step() {
+	if (!sync_waiting || User_Logger_IsBusy() || !Small_Has_Room(0)) return;
+	Small_Commit(USBPROTO_SYNC | USBPROTO_REPLY, sync_request_id, 0);
+	sync_waiting = false;
+}
+
 static void Handle_Request(const UsbProto_Packet *request) {
 	switch (request->type) {
 	case USBPROTO_HELLO:		Handle_Hello(request); break;
@@ -557,7 +632,7 @@ static void Handle_Request(const UsbProto_Packet *request) {
 	case USBPROTO_READ_FILE:	Handle_Read(request); break;
 	case USBPROTO_CANCEL:		Handle_Cancel(request); break;
 	case USBPROTO_STREAM:		Handle_Stream(request); break;
-	case USBPROTO_SYNC:			User_Logger_Sync(); Reply(request, 0); break;
+	case USBPROTO_SYNC:			Handle_Sync(request); break;
 	case USBPROTO_LOG_START:	User_Logger_Start(); Reply(request, 0); break;
 	case USBPROTO_LOG_STOP:		User_Logger_Stop(); Reply(request, 0); break;
 	default:					Reply_Error(request->type, request->request_id, USBPROTO_ERR_UNKNOWN_TYPE); break;
@@ -619,6 +694,7 @@ void User_USB_Poll() {
 	}
 
 	Process_Rx();
+	Sync_Step();
 	Reader_Step();
 	if (can_block_started && User_Time_Us() - can_block_since_us >= CAN_BATCH_INTERVAL_US) Can_Stream_Flush();
 	Tx_Step();
@@ -647,6 +723,10 @@ void User_USB_StreamCanFrame(const User_CAN_Frame *frame) {
 
 void User_USB_StreamCanError(uint64_t timestamp_us, const LogFmt_CanError *error) {
 	Can_Stream_Add(Add_Can_Error, timestamp_us, error);
+}
+
+void User_USB_OnFileDelete(const char *name) {
+	if (reader.active && !reader.ending && strcmp(reader.name, name) == 0) Reader_Finish(USBPROTO_READ_FILE_DELETED);
 }
 
 void User_USB_StreamDropped(uint32_t count) {

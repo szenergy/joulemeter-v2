@@ -1,0 +1,123 @@
+:root {
+  color-scheme: light dark;
+  --bg: light-dark(#f4f5f6, #11151a);
+  --surface: light-dark(#ffffff, #1a2027);
+  --line: light-dark(#d9dde1, #2c343d);
+  --text: light-dark(#1b2127, #e7eaed);
+  --muted: light-dark(#59636d, #9aa5b0);
+  --accent: #f5b83d;
+  --error: light-dark(#b3261e, #ff8a80);
+  font: 16px/1.5 system-ui, sans-serif;
+  background: var(--bg);
+  color: var(--text);
+}
+* {
+  box-sizing: border-box;
+}
+body {
+  margin: 0;
+}
+#root {
+  max-width: 60rem;
+  min-height: 100vh;
+  margin: 0 auto;
+  padding: 0 1rem;
+  display: flex;
+  flex-direction: column;
+}
+header,
+footer,
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.75rem;
+}
+header {
+  justify-content: space-between;
+  padding: 1rem 0;
+  border-bottom: 1px solid var(--line);
+}
+h1 {
+  margin: 0;
+  font-size: 1.25rem;
+}
+h2 {
+  margin: 0 0 0.75rem;
+  font-size: 1rem;
+}
+main {
+  flex: 1;
+  padding: 1.5rem 0;
+}
+section {
+  margin-bottom: 2rem;
+}
+dl {
+  margin: 0;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(13rem, 1fr));
+  gap: 0.75rem;
+}
+dl.wide {
+  grid-template-columns: repeat(auto-fit, minmax(17rem, 1fr));
+}
+dl > div {
+  padding: 0.75rem 1rem;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 0.5rem;
+}
+dt,
+.details,
+.empty,
+footer {
+  color: var(--muted);
+  font-size: 0.875rem;
+}
+dd {
+  margin: 0;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+.empty {
+  padding: 3rem 0;
+  text-align: center;
+  font-size: 1rem;
+}
+.notice {
+  margin: 0 0 1rem;
+  padding: 0.75rem 1rem;
+  border: 1px solid currentColor;
+  border-radius: 0.5rem;
+}
+.error {
+  color: var(--error);
+}
+button {
+  padding: 0.5rem 1rem;
+  font: inherit;
+  color: inherit;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 0.5rem;
+  cursor: pointer;
+}
+button.primary {
+  color: #1b1503;
+  background: var(--accent);
+  border-color: var(--accent);
+}
+button:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+footer {
+  padding: 1rem 0;
+  border-top: 1px solid var(--line);
+}

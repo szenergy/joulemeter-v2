@@ -1,6 +1,10 @@
-test_logfmt
-make_sample_log
-sample.bin
-decoded.txt
-decoded_events.txt
-test_usbproto
+/test_logfmt
+/make_sample_log
+/sample.bin
+/decoded.txt
+/decoded_events.txt
+/test_usbproto
+/test_panel
+/sim_panel
+/make_usb_packets
+/usb_packets.json

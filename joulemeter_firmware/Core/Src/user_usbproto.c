@@ -6,10 +6,12 @@
 #include "user_usbproto.h"
 
 #define HELLO_SIZE			22U
-#define STATUS_SIZE			(LOGFMT_DATETIME_SIZE + 1U + 8U + 3U + NAME_FIELD + 4U + 8U + 8U + 4U)
+#define STATUS_SIZE			(LOGFMT_DATETIME_SIZE + 1U + 8U + 3U + NAME_FIELD + 4U + 8U + 8U + 4U + 1U)
 #define NAME_FIELD			(USBPROTO_NAME_MAX + 1U)	// Fixed size, NUL padded
-_Static_assert(USBPROTO_LIST_ENTRY_SIZE == NAME_FIELD + 4U + 2U + 2U + 1U, "List entry layout");
+_Static_assert(USBPROTO_LIST_ENTRY_SIZE == NAME_FIELD + 4U + 2U + 2U + 1U + 4U + 2U, "List entry layout");
 #define BLOCK_USED_OFFSET	6U
+#define ENTRY_FLAG_BEING_WRITTEN	0x01U
+#define ENTRY_FLAG_SESSION_KNOWN	0x02U
 
 static void Put16(uint8_t *p, uint16_t v) {
 	p[0] = (uint8_t)v;
@@ -180,6 +182,7 @@ uint16_t UsbProto_PutStatus(uint8_t *p, const UsbProto_Status *status) {
 	Put64(p + 4, status->card_free_bytes);
 	Put64(p + 12, status->card_total_bytes);
 	Put32(p + 20, status->can_esr);
+	p[24] = status->car_session_blocked;
 	return STATUS_SIZE;
 }
 
@@ -199,6 +202,7 @@ bool UsbProto_ParseStatus(const UsbProto_Packet *packet, UsbProto_Status *status
 	status->card_free_bytes = Get64(p + 4);
 	status->card_total_bytes = Get64(p + 12);
 	status->can_esr = Get32(p + 20);
+	status->car_session_blocked = p[24] != 0U;
 	return true;
 }
 
@@ -233,7 +237,10 @@ uint16_t UsbProto_PutList(uint8_t *p, const UsbProto_FileEntry *entries, uint8_t
 		Put32(e + NAME_FIELD, entries[i].size);
 		Put16(e + NAME_FIELD + 4U, entries[i].fat_date);
 		Put16(e + NAME_FIELD + 6U, entries[i].fat_time);
-		e[NAME_FIELD + 8U] = entries[i].being_written;
+		e[NAME_FIELD + 8U] = (uint8_t)((entries[i].being_written ? ENTRY_FLAG_BEING_WRITTEN : 0U)
+			| (entries[i].session_known ? ENTRY_FLAG_SESSION_KNOWN : 0U));
+		Put32(e + NAME_FIELD + 9U, entries[i].session_id);
+		Put16(e + NAME_FIELD + 13U, entries[i].chunk_index);
 	}
 	return (uint16_t)(1U + count * USBPROTO_LIST_ENTRY_SIZE);
 }
@@ -248,7 +255,10 @@ bool UsbProto_ParseList(const UsbProto_Packet *packet, UsbProto_FileEntry *entri
 		entries[i].size = Get32(e + NAME_FIELD);
 		entries[i].fat_date = Get16(e + NAME_FIELD + 4U);
 		entries[i].fat_time = Get16(e + NAME_FIELD + 6U);
-		entries[i].being_written = e[NAME_FIELD + 8U] != 0U;
+		entries[i].being_written = (e[NAME_FIELD + 8U] & ENTRY_FLAG_BEING_WRITTEN) != 0U;
+		entries[i].session_known = (e[NAME_FIELD + 8U] & ENTRY_FLAG_SESSION_KNOWN) != 0U;
+		entries[i].session_id = Get32(e + NAME_FIELD + 9U);
+		entries[i].chunk_index = Get16(e + NAME_FIELD + 13U);
 	}
 	*count = n;
 	return true;

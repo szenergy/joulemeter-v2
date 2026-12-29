@@ -139,7 +139,7 @@ The file always has its full reserved size, and the unused tail is not erased (i
 | 24     | 484  | Records                                                             |
 | 508    | 4    | CRC-32/MPEG-2 of bytes 0–507 (the hardware CRC unit at reset settings) |
 
-A block is valid only if the magic, the session ID, the sequence number and the CRC all match. The valid blocks are always a prefix of the file, so the decoder stops at the first invalid one.
+A block is valid only if the magic, the session ID, the sequence number and the CRC all match. The panel writes the blocks in order, so the valid blocks are a prefix of the file. A block in the middle can still be damaged later, so decoders skip and count bad blocks before the last valid one.
 The random session ID rejects old data from deleted files, even when the backup domain (and so any counter) has been lost.
 
 **Records** are type + length + payload, so new types can be added without breaking old decoders. Every payload starts with the timestamp as an `i32` µs offset from the block's base timestamp. It is signed because frames from the RX ring buffer can be older than a record already in the block.
@@ -147,8 +147,8 @@ The exact byte layout is in `user_logfmt.c`.
 
 | Type | Record              | Payload                                                                                          |
 | ---- | ------------------- | ------------------------------------------------------------------------------------------------ |
-| 0x01 | CAN frame           | offset, ID `u32`, DLC, data[DLC]. No IDE or RTR bit: IDs above 0x7FF are extended, and the network sends no RTR frames |
-| 0x02 | Session header      | The only record in block 0 of each file: offset (when the RTC was read), firmware version, chunk index, RTC valid flag, RTC date/time with sub-seconds |
+| 0x01 | CAN frame           | offset, ID `u32`, DLC, data[DLC]. Bit 31 of the ID is set for extended frames, the same as in DBC files, because an extended ID can be small enough to look like a standard one. The network sends no RTR frames, so they are not marked |
+| 0x02 | Session header      | The only record in block 0 of each file: offset (when the RTC was read), firmware version, chunk index, RTC valid flag, RTC date/time with sub-seconds, MCU unique ID (which panel wrote the log) |
 | 0x03 | CAN error event     | offset, `CAN_ESR` (TEC, REC, last error code, warning / passive / bus-off flags), "new errors" flag. Logged when error events were latched, and when the error state changes |
 | 0x04 | Frames dropped      | offset, number of frames lost since the previous record                                          |
 | 0x05 | Time set            | offset, the new RTC date/time                                                                    |
@@ -232,6 +232,9 @@ The ticked items are written and build, but are **not tested on hardware** yet. 
 - [x] **[P0] (.ioc)** Enable RNG (for the session ID) and CRC (hardware CRC-32).
 - [x] **[P0]** SD card SPI driver `user_sd.c` on `hspi1`, CS PA2, card detect PA3:
       init at ≤ 400 kHz (CMD0, CMD8, ACMD41, CMD58; SDHC/SDXC, SDSC optional), then full speed. Blocking single-block read and write (for FatFs), and the non-blocking block write with busy polling (for the logger).
+- [x] **[P1]** CRC checking between the MCU and the card: CMD59 makes the card check commands (CRC-7) and written blocks (CRC-16), and the driver checks single-sector reads. A damaged transfer is repeated up to 2 times.
+      This also protects the FAT and directory sectors, which FatFs reads, changes and writes back. Multi-block reads (downloads) are not checked by the driver, because every log block has its own CRC-32, which the web app checks.
+      The CRC-16 comes from the CRC unit (borrowed from the log block CRC). The CRC in the SPI peripheral is **not** used, so leave it off in the `.ioc`: the HAL would add a CRC after every transfer, also after single command bytes, and with DMA it sends its own CRC on MOSI after a read, which the card can take for a command.
 - [x] **[P0]** FatFs glue: `user_diskio.c` (USER CODE blocks) calls `user_sd.c`. `get_fattime` reads the RTC.
 - [x] **[P0]** Log format module `user_logfmt.c`: pure C, no HAL. Block header, CRC (callback, so a software CRC can be used on the host), record encoders. Host unit tests.
 - [x] **[P0]** Logger state machine `user_logger.c`: mount, create the chunk file, raw block writes, 1 s flush, chunk change, card removal and write errors.
@@ -240,9 +243,11 @@ The ticked items are written and build, but are **not tested on hardware** yet. 
 - [x] **[P1]** Time-set record from `User_RTC_Set`.
 - [x] **[P1]** Card-full cleanup (delete oldest, retry when `f_expand` fails).
 - [x] **[P1]** Trim at power-up and after card insertion, so short sessions do not keep 64 MB each.
-- [x] **[P1]** Host decoder `tools/jmlog_decode.py` (Python 3, standard library only): log → candump text or CSV (`--csv`), sorted by time.
+- [x] **[P1]** Host decoder `tools/jmlog_decode.py` (Python 3, standard library only): log → candump text or CSV (`--csv`), sorted by the time since power-up.
       It reimplements the format, so a format change must be made in both `user_logfmt.c` and the decoder. `make` in `tests/` checks that they agree.
-      The web app can still compile `user_logfmt.c` to WASM.
+      The web app has its own TypeScript decoder, checked against the same expected output (section 3).
+- [x] **[P1]** Panel simulation `tests/test_panel.c` with `tests/sim/`: runs the real `user_sd.c`, `user_logger.c`, `user_usb.c` and FatFs on a PC, with a simulated SD card (byte by byte, checks CRCs, can damage transfers) and USB host. Part of `make` in `tests/`.
+      It does not cover the HAL, the interrupts, real timing or the behaviour of real cards.
 - [ ] **[P1]** Power-cut test on the bench: switch the supply off at random times (relay, 100+ cycles). Then check that every file decodes, that the data loss is ≤ 1 s, and that a PC disk check finds no errors other than lost clusters.
 - [ ] **[P1]** Buy and test an industrial SD card with power-loss protection, and use it for the power-cut test.
 - [ ] **[P2]** LED status: card missing or error, logging.
@@ -261,14 +266,14 @@ The ticked items are written and build, but are **not tested on hardware** yet. 
 - The web app must work **offline** at the track after it was opened once (PWA).
 - Features: list, download and save logs; live CAN traffic and live joulemeter values; set the panel's RTC; export logs as decoded CSV / xlsx (from the car's DBC file), as raw CSV / candump, or as the original `.bin`.
   Each car has its own DBC. Exports contain **DBC signals only**: the derived columns of the old LabVIEW export (lap and race times, distances, joules, efficiency, …) are calculated afterwards in other tools.
-- The web app is a **standalone app**, separate from the team's log analyser (SZenergy Pro Analyser), but built on the same stack so the same people can maintain both.
-- The log format (`user_logfmt.c`) and the USB protocol (`user_usbproto.c`) are pure C, compiled into the web app's Rust core, so the firmware and the web app cannot drift apart.
+- The web app is a **standalone app**, separate from the team's log analyser (SZenergy Pro Analyser). It uses the same UI tools (React, Vite, bun), but not the analyser's Rust core.
+- The log format (`user_logfmt.c`) and the USB protocol (`user_usbproto.c`) are pure C, and are ported to TypeScript in the web app. Shared test data written by the C code keeps the two in step (see "Web app").
   `tools/jmlog_decode.py` is only a debugging aid until the web app exists.
 
 ### USB protocol
 
 **Transport.** USB CDC (virtual COM port). Packets have a small header with the payload length, so file data can go from the SD card into the USB buffer by DMA without the CPU touching the bytes.
-There is no CRC: USB bulk transfers are CRC-checked and retried by the hardware, and the firmware never drops received bytes (see "Flow control").
+There is no CRC in the packets: USB bulk transfers are CRC-checked and retried by the hardware, and the firmware never drops received bytes (see "Flow control"). Log data has the CRC-32 of each block, which also covers the way from the card to the MCU.
 
 **Packet** (little-endian):
 
@@ -293,12 +298,12 @@ A reply has the request's type with bit 7 set, or the type `ERROR` with an error
 | Type | Request    | Request payload                    | Reply payload                                                                                     |
 | ---- | ---------- | ---------------------------------- | ------------------------------------------------------------------------------------------------- |
 | 0x01 | HELLO      | none                               | Magic, protocol version, firmware version, MCU unique ID                                          |
-| 0x02 | GET_STATUS | none                               | RTC date/time and `User_Time_Us` read at the same moment, RTC valid flag, car supply present, card state, logger state (idle, logging started by the car supply, logging started by `LOG_START`), current file name and blocks written, card free / total bytes (cached, because `f_getfree` can take seconds), CAN error state |
+| 0x02 | GET_STATUS | none                               | RTC date/time and `User_Time_Us` read at the same moment, RTC valid flag, car supply present, card state, logger state (idle, logging started by the car supply, logging started by `LOG_START`), current file name and blocks written, card free / total bytes (cached, because `f_getfree` can take seconds), CAN error state, "car session blocked" flag (the car supply is present, but `LOG_STOP` ended the session) |
 | 0x03 | SET_TIME   | date/time                          | none. Calls `User_RTC_Set`, which also writes the time-set record                                 |
-| 0x04 | LIST_FILES | start index                        | Up to N entries: name, size, FAT date/time, "being written" flag. The host repeats with a higher index until it gets no entries |
+| 0x04 | LIST_FILES | start index                        | Up to N entries: name, size, FAT date/time, "being written" flag, session ID and chunk index from the file's first block (with a flag that says if they could be read). In directory order. The host repeats with a higher index until it gets no entries |
 | 0x05 | READ_FILE  | name, first block, block count     | A stream of data packets, then an end packet (see "Downloads")                                    |
-| 0x06 | CANCEL     | request ID                         | none. Stops a running `READ_FILE` after the packet in flight                                      |
-| 0x07 | SYNC       | none                               | none. Closes the open log block now, so a read of the current file gets everything up to this moment |
+| 0x06 | CANCEL     | request ID                         | none. Stops a running `READ_FILE` after the packet in flight. This reply comes before the end packet, and a new `READ_FILE` is refused ("busy") until the end packet |
+| 0x07 | SYNC       | none                               | none. Closes the open log block now. The reply comes when it is on the card, so a read after the reply gets everything up to this moment |
 | 0x08 | STREAM     | bit mask (CAN frames, live values) | none. Streams stop when DTR goes low or the USB is suspended                                      |
 | 0x09 | LOG_START  | none                               | none. Starts a session now, also without the car supply (see "Logging and the power source")     |
 | 0x0A | LOG_STOP   | none                               | none. Ends the current session: flush, trim, close                                                |
@@ -307,8 +312,8 @@ A reply has the request's type with bit 7 set, or the type `ERROR` with an error
 
 | Type | Message    | Payload                                                                                                                  |
 | ---- | ---------- | ------------------------------------------------------------------------------------------------------------------------ |
-| 0x40 | CAN_BATCH  | `u64` base timestamp, then records **in the log block format** (CAN frames, CAN errors, frames dropped). Sent at least every 50 ms. The web app parses them with the same `user_logfmt` code as the logs |
-| 0x41 | LIVE       | voltage, current, power, energy (`float`), sent on every joulemeter tick (20 Hz)                                         |
+| 0x40 | CAN_BATCH  | The used part of a log block: the 24-byte block header and the records (CAN frames, CAN errors, frames dropped), without the CRC. Sent at least every 50 ms. The web app parses them with the same `logfmt.ts` code as the logs |
+| 0x41 | LIVE       | `u64` time since power-up, then voltage, current, power, energy (`float`), sent on every joulemeter tick (20 Hz)                                         |
 
 At 600 frames/s, the CAN stream is about 12 KB/s, far below the link speed. Stream packets are sent between the data packets of a download.
 
@@ -326,7 +331,7 @@ The web app opens the port with a large `bufferSize` (1 MiB). The default of 255
 3. Each sector's 512 data bytes go by **DMA** straight into a USB buffer, after the 8-byte packet header and a `u32` block index. One data packet holds 8 blocks (4 KB).
 4. There are **two such buffers**: while one is sent over USB, the other fills from the card. When neither is free, the panel waits before it reads the next sector.
    The card only sends while the MCU clocks SPI1, so it simply waits too, with CS held low (nothing else uses SPI1). Ending the read with CMD12 instead would pay the access delay again for every pause.
-5. At the end of the range, or on `CANCEL`, the read is stopped with CMD12, and an end packet gives the result: complete, cancelled, or the error.
+5. At the end of the range, or on `CANCEL`, the read is stopped with CMD12, and an end packet gives the result: complete, cancelled, read error, or "file deleted" (the logger needed room for a new file).
 
 The CPU only polls for each sector's start token and starts the DMA. FatFs is not called during the download. Reading raw sectors also works when a directory size is larger than the chain after an interrupted trim.
 
@@ -358,32 +363,64 @@ The panel logs only while the **car supply is present**, or when a session was *
 
 ### Web app
 
-- **Stack** (the same as the analyser): React, TypeScript, Vite and bun for the UI, `vite-plugin-pwa` for offline use, and a Rust core compiled to WASM with wasm-pack, running in a web worker.
+- **Stack:** TypeScript only: React, Vite and bun, with `vite-plugin-pwa` for offline use. No Rust and no WASM, so **bun is the only build tool**.
   Hosted as a static site on GitHub Pages (Web Serial needs HTTPS), deployed with a `build.sh` like the analyser's.
-  The USB link (Web Serial) runs in the main thread. Log decoding and exports run in the worker, so large files do not freeze the UI.
-- **Rust core** (`webapp/core`): `build.rs` compiles `user_logfmt.c` and `user_usbproto.c` straight from `joulemeter_firmware/Core/Src` with the `cc` crate, and a small safe Rust wrapper calls them.
-  For `wasm32-unknown-unknown` there is no C library: the crate has a stub `string.h` that only declares `memcpy` / `memset` / `memcmp`, and Rust's runtime provides them.
-  Native `cargo test` builds the same C code with the host compiler, so the core is tested without a browser.
-  Build requirements: rustup with the `wasm32-unknown-unknown` target, wasm-pack, bun, and clang plus llvm-ar with the WebAssembly target (Fedora: `dnf install clang llvm`).
-- **Connect:** `navigator.serial.requestPort` with the panel's USB IDs as the filter, then `HELLO` to check that it is really a joulemeter and that the protocol version matches.
+  The USB link (Web Serial) runs in the main thread. Log decoding and exports run in a web worker, so large files do not freeze the UI.
+- **Core modules** (`webapp/src/core/`): plain TypeScript with no React and no browser UI, so `bun test` can run them without a browser:
+  `logfmt.ts` (reads log blocks and records), `usbproto.ts` (writes requests, reads replies and stream messages), `dbc.ts`, and the export writers.
+  `u64` timestamps and sizes are read as normal numbers, which are exact up to 2^53 (285 years in µs).
+- **Keeping the C and TypeScript code in step:** the log format and the USB protocol exist in both languages. The C code in the firmware is the reference, and it writes the test data (`tests/fixtures/`, committed):
+  a sample log, one packet of every USB message type with its expected field values, and the numbers of all enums (message types, error codes, states, results).
+  - `bun test` must decode all of it to the expected values, and encode every request to exactly the same bytes.
+  - `make` in `tests/` writes the test data again and fails if it differs from the committed files. So building the web app needs no C compiler. This only works if both are run, so a GitHub Actions job runs both on every push.
+  - Expected values for decoded DBC signals come from `cantools` (generated once, committed), not from our own code. A small synthetic DBC covers what the test DBC does not have: float signals, offsets, signals over 32 bits.
+- **Connection:**
+  - `navigator.serial.requestPort` with the panel's USB IDs as the filter, then `HELLO` to check that it is really a joulemeter and that the protocol version matches. A panel that was allowed before is found with `getPorts()` and the `connect` event, without a new dialog.
+  - Before `HELLO`, DTR is set to false and then to true, because it can already be on after a crashed tab, and only a rising edge resets the panel. The end of an old packet (up to about 4 KB) can still arrive: the parser skips it without an error message.
+  - The states are connecting, ready, not answering, and lost. The panel can be busy for a few seconds after power-up (mounting the card, trimming, counting free space), so `HELLO` is repeated for up to 10 s. Other requests time out after 5 s, and a download after 5 s without data.
+  - Request IDs are not reused while an old reply can still arrive, and replies with unknown IDs are ignored.
+  - When a laptop sleeps, the panel ends the streams and the download **without an end packet**. So after a timeout, a lost port or a wake-up, the app connects again, switches the streams back on, and continues a download from the last good block.
+  - If the port cannot be opened, the app says why this usually happens: another tab or program uses it, or on Linux the user has no access.
+- **Linux:** the serial port needs access rights (usually the `dialout` group), and ModemManager can hold the port for a few seconds after plugging in. `webapp/` has a udev rule for both (`uaccess` and `ID_MM_DEVICE_IGNORE`), and the "cannot open" message links to it. Windows and macOS need nothing.
 - **Status page:** RTC time compared with the PC's clock, card state, free space, car supply, logging state (and whether the car or the web app started it) with Start / Stop buttons, current file, CAN error state, live joulemeter values.
-  The clock can be set with one button, and optionally automatically on connect when it is off by more than 2 s. The RTC holds the PC's **local** time, the same as the old log names.
-- **Files page:** the list of logs, grouped by session (the chunks of one session share its session ID). Download saves the original `.bin` with the File System Access API, written to disk as it arrives, so large files do not fill the RAM.
-  `.bin` files from a card reader can be opened directly.
+  "Recording" is shown only when there is a current file and its block count grows. Otherwise the page says **"not recording"** and why: no card, card error, no car supply, or stopped with `LOG_STOP` until the car is switched off and on. The logger state alone is not enough: it also says "started by the car supply" when there is no card.
+  The clock can be set with one button, and optionally automatically on connect when it is off by more than 2 s. The RTC holds the PC's **local** time, the same as the old log names. `SET_TIME` has no sub-seconds, so it is sent at the start of a PC second.
+- **Files page:** the list of logs, grouped by session ID and sorted by chunk index. A session can have a `log_notime_…` first chunk and dated later ones, so the names are not used for this.
+  Files can come and go between two list pages while logging, so the app removes duplicates.
+  - The user picks the target first (the browser only opens the dialog right after a click): one file, or a folder for a session with several chunks. The browser does not allow the Downloads, Documents and Desktop folders themselves, only folders inside them, so the app says that.
+  - The original `.bin` is written to disk as it arrives. Every block is checked (magic, session ID, sequence number, CRC). A bad block is requested again up to 2 times, then it is kept and reported.
+  - The browser puts the data in the real file only when it is closed. So after a cancel or a lost connection, the app closes the partial file and says that it is incomplete.
+  - A log on the panel is exported in two steps: download, then export from the downloaded file.
+  - `.bin` files from a card reader can be opened directly.
 - **Live page:** one row per CAN ID: message name from the DBC, count, rate, last data and the decoded signals (value tables shown as text). It can be paused.
-- **DBC:** parsed in the Rust core with the `can-dbc` crate. Decoding supports Intel and Motorola byte order, signed and unsigned, factor, offset, unit, value tables (`VAL_`) and float signals (`SIG_VALTYPE_`). Extended IDs have bit 31 set in the DBC, which is removed.
+- **DBC:** read by a small parser of our own, which uses only the messages, signals, value tables and signal types and skips everything else. Decoding supports Intel and Motorola byte order, signed and unsigned, factor, offset, unit, value tables (`VAL_`) and float signals (`SIG_VALTYPE_`). Extended IDs have bit 31 set in the DBC, the same as in the log, so the IDs are compared as they are.
+  It must cope with CRLF, Windows-1252 text (`°C`), comments over several lines, the `VECTOR__INDEPENDENT_SIG_MSG` pseudo-message, frames shorter than the DBC says (their missing signals stay empty), and signals with factor 0 such as `RESERVED` (skipped).
+  Multiplexed signals are not decoded yet, so the app warns if a DBC has them instead of showing wrong values.
   The user loads a DBC from disk, and the app keeps the loaded DBCs (IndexedDB), so each car's file is chosen once. Nothing is bundled with the app.
+  The choice is remembered for each panel ID (from `HELLO`, or from the log's session record). Panels and cards can move between cars, so the live page and the export dialog always show the active DBC and let the user change it.
   `tests/samples/SZElectron_2027.dbc` is the test DBC. It also defines the panel's own `JouleMeter` frame (0x350), and it matches `Send_Energy_CAN`.
-- **Exports** (chunks of one session are joined in chunk order):
+- **Time:**
+  - Records are ordered and chunks are joined only by the time since power-up. It is one continuous timeline, and setting the clock does not change it. `Time_[s]` starts at the earliest record of the session, which can be older than the session record.
+  - The last valid clock reading of the session (session or time-set record) gives `Date_Time` for **all** rows, also for those before the clock was set. Without a valid reading, `Date_Time` is empty.
+  - The RTC time is a plain local time without a time zone. In JavaScript it is only handled with `Date.UTC` and the `getUTC…` functions, so the time zone of the PC never changes it.
+  - Records are only slightly out of order (frames wait in the RX ring), so they are sorted in a small window, not all in RAM.
+- **Exports** (chunks of one session are joined in chunk order). If a chunk is missing, the export shows the gap: old values are not held across it, and it is listed as an event. The first chunks of a long session are the first to be deleted from a full card.
   - **Decoded CSV / xlsx**, two layouts the user picks:
-    - **Fixed rate** (default 20 Hz, selectable): one row per time step, each column holding the last received value. Empty until the message is first received. This matches the old export.
+    - **Fixed rate** (default 20 Hz, selectable): one row per time step, each column holding the last received value. Empty until the message is first received (the old export has zeros there).
     - **Per frame:** one row per received frame, with that message's signals filled in.
-  - Columns: `Time_[s]` (since the session start), `Date_Time` (when the RTC was valid), then one column per DBC signal, named like the old export: `x<ID in hex>_<signal>_[<unit>]`, for example `x350_JM_Voltage_[V]`.
-  - xlsx: written with the `rust_xlsxwriter` crate. A 1.5 h chunk at 20 Hz is about 100 000 rows and 10 million cells, so check the memory use early.
-    If it builds the whole file in RAM and that is too much, write the sheet XML in parts instead. A second sheet lists the events (CAN errors, dropped frames, time set).
-    Excel allows at most 1 048 576 rows, so the per-frame layout is split over several sheets when it is longer (a full chunk at 600 frames/s is about 3.2 million rows).
+  - Columns: `Time_[s]` (since the session start), `Date_Time`, then one column per DBC signal, built like in the old export: `x<ID in hex>_<signal>_[<unit>]`, for example `x350_JouleMeter_Voltage_[V]`. The signal names come from the DBC, so they are not the same as the old ones.
+    Values are rounded to the decimals of the signal's factor, otherwise JavaScript writes 0.30000000000000004.
+  - CSV has two formats: standard (comma, decimal point, the default) and **Hungarian Excel** (semicolon, decimal comma, UTF-8 with BOM), which opens there with a double click. The app remembers the choice.
+  - xlsx: written by a small writer of our own. An xlsx file is a zip of XML files, so the rows are written as XML, compressed with the browser's `CompressionStream` and saved to disk as they are made.
+    A 1.5 h chunk at 20 Hz is about 100 000 rows. With 40 signals that is 4 million cells, too much to hold in RAM. `Date_Time` gets a real date format. A file over 4 GB is refused with a clear message. A separate sheet lists the events (CAN errors, dropped frames, time set).
+    Excel allows at most 1 048 576 rows, so the per-frame layout is split over several sheets when it is longer (a full chunk at 600 frames/s is about 3.2 million rows). The app suggests CSV for such logs.
   - **Raw CSV / candump**: the undecoded frames, the same output as `tools/jmlog_decode.py`, so both are checked against `tests/expected_decode.txt`.
   - **Original `.bin`**, unchanged.
+- **Offline use and updates:** all files including the HTML are stored at the first visit, and the app shows when it is ready for offline use, and its version. A new version is installed only when the user agrees (`registerType: 'prompt'`), and never during a transfer.
+  Do not copy the analyser's PWA settings: they do not store the HTML, and they reload open tabs on an update. Both apps can share one `github.io` origin, so the database and cache names start with `joulemeter-`.
+- **Working without a PCB:** the serial port is behind a small interface with two other implementations:
+  - the **simulated panel**: the program in `tests/sim/`, which runs the real firmware code, connected to the app through a small WebSocket bridge (`bun run sim`). The whole app can be built and tried with it.
+  - a **fake panel** in TypeScript for `bun test`, for the bad cases: split packets, no answer, lost connection, bad blocks, late replies.
 
 ### Checklist
 
@@ -406,12 +443,20 @@ Firmware (the ticked code items are written and build, but are **not tested on h
 - [ ] **[P2]** Firmware update from the web app: a request writes a magic value to a backup register and resets, and early boot jumps to the STM32's system bootloader, which speaks USB DFU (WebUSB).
 
 Web app (`webapp/`):
-- [ ] **[P0]** Project setup: React, Vite, TypeScript, bun, PWA, Rust core with wasm-pack in a worker, `build.sh` deployment to GitHub Pages.
-- [ ] **[P0]** `build.rs` with the `cc` crate for `user_logfmt.c` and `user_usbproto.c`, the stub `string.h`, the Rust wrapper. `cargo test` decodes the sample log from `tests/make_sample_log.c` and must match `tests/expected_decode.txt`.
-- [ ] **[P0]** Connect, `HELLO` version check, status page, set clock, start / stop logging.
-- [ ] **[P0]** Files page: list and download `.bin` (with progress, cancel, and the file being written), open local `.bin` files. Port opened with `bufferSize` 1 MiB.
+- [x] **[P0]** Project setup: React, Vite, TypeScript, bun, PWA. Works offline after one visit (checked in a Chromium browser).
+- [ ] **[P0]** Web worker for decoding and exports.
+- [ ] **[P1]** First deployment with `webapp/build.sh` (written, not run yet: the repository has no remote).
+- [x] **[P0]** Simulated panel as a program: `tests/sim/sim_panel.c`, with stdin/stdout as the USB link, a disk image file, and a made-up CAN bus with the messages of the test DBC. `bun run sim` in `webapp/` connects it to the app over a WebSocket (`webapp/dev/`).
+- [x] **[P0]** Test data in `tests/fixtures/`: the sample log from `tests/make_sample_log.c`, and every USB message with its expected values from `tests/make_usb_packets.c`. `make` checks that the committed files are up to date, `make fixtures` writes them again.
+- [x] **[P0]** `logfmt.ts` and `usbproto.ts` with `bun test`: the sample log must match `tests/expected_decode.txt`, and the USB packets must match in both directions.
+- [ ] **[P0]** Connection (states, timeouts, reconnect, see "Connection"), tested with the fake panel. Status page with "not recording" reasons, set clock, start / stop logging.
+      A basic version exists: connect, `HELLO`, request timeouts, status with "not recording" reasons, live values. Missing: the "not answering" state, automatic reconnect, the fake panel, and the buttons for the clock and logging.
+- [ ] **[P0]** Files page: list and download `.bin` (with block checks, progress, cancel, resume, and the file being written), open local `.bin` files. Port opened with `bufferSize` 1 MiB.
+- [ ] **[P0]** Raw CSV / candump export (`rawexport.ts` is written and tested, the page is missing).
 - [ ] **[P0]** Live page with raw frames, live joulemeter values.
-- [ ] **[P1]** DBC loading (`can-dbc`), signal decoding, per-car DBC selection, decoded live view.
-- [ ] **[P1]** Exports: decoded CSV and xlsx (both layouts), raw CSV / candump, session chunk joining. Tests against `tests/expected_decode.txt` and against a decoded sample with `tests/samples/SZElectron_2027.dbc`.
+- [ ] **[P1]** DBC parser (`dbc.ts`) and loading, signal decoding, per-car DBC selection, decoded live view.
+- [ ] **[P1]** Exports: decoded CSV (both layouts, both CSV formats), session chunk joining and gaps, then xlsx. The xlsx writer streams to disk: check the memory use with a full 64 MB chunk, and open the result in Excel and LibreOffice. Tests against `tests/expected_decode.txt` and against a decoded sample with `tests/samples/SZElectron_2027.dbc`.
+- [ ] **[P1]** GitHub Actions: `make` in `tests/` and `bun test`. The udev rule for Linux.
+- [ ] **[P0]** When a PCB is ready, before anything else: connect, status, list and one checked download on the real panel, on Windows and Linux.
 - [ ] **[P2]** Plots, live and from logs.
 - [ ] **[P2]** DBC multiplexed signals (`m` / `M`), if a car's DBC uses them.

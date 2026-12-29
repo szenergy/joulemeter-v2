@@ -2,7 +2,9 @@
  * user_logfmt.h
  *
  *  SD log block and record format (AGENTS.md section 2). Pure C without HAL, so the
- *  host decoder and the unit tests use the same code. All fields are little-endian.
+ *  host unit tests use the same code. All fields are little-endian.
+ *  The web app and tools/jmlog_decode.py have their own decoders, so a change here must
+ *  be made there too.
  */
 
 #ifndef INC_USER_LOGFMT_H_
@@ -12,6 +14,7 @@
 #include <stdbool.h>
 
 #define LOGFMT_BLOCK_SIZE		512U
+#define LOGFMT_ID_EXT			0x80000000U		// Set in the ID of an extended frame, the same as in DBC files
 #define LOGFMT_HEADER_SIZE		24U
 #define LOGFMT_CRC_OFFSET		(LOGFMT_BLOCK_SIZE - 4U)
 #define LOGFMT_PAYLOAD_SIZE		(LOGFMT_CRC_OFFSET - LOGFMT_HEADER_SIZE)
@@ -48,6 +51,7 @@ typedef struct {
 	uint16_t chunk_index;
 	bool rtc_valid;
 	LogFmt_DateTime rtc;	// Read at the record's timestamp
+	uint32_t uid[3];		// The MCU's unique ID, so a log shows which panel wrote it
 } LogFmt_Session;
 
 typedef struct {

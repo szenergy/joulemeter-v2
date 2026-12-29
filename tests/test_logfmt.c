@@ -76,6 +76,7 @@ static void Test_Session_And_Dropped_Round_Trip() {
 		.rtc_valid = true,
 		.rtc = { .year = 2026, .month = 12, .day = 16, .hour = 14, .minute = 30, .second = 5,
 				 .subsec_num = 100, .subsec_den = 256 },
+		.uid = { 1, 2, 0xFFFFFFFFU },
 	};
 	LogFmt_BlockInit(block, SESSION_ID, 0);
 	CHECK(LogFmt_AddSession(block, 42, &in));

@@ -3,12 +3,14 @@
 
     python3 jmlog_decode.py [--csv] log_20261216_143005.bin [more files ...]
 
-Each file is decoded on its own, up to its first invalid block, and its records are
-sorted by time (frames taken from the panel's RX buffer can be logged slightly out of order).
-Timestamps are wall-clock time if the RTC was valid (the RTC's time is used as it is,
-without a time zone), otherwise seconds since power-up until a time-set record appears.
+Each file is decoded on its own. Damaged blocks are skipped and counted.
+The records are sorted by the time since power-up (frames taken from the panel's RX buffer can be
+logged slightly out of order), so setting the clock never changes their order.
+The last valid clock reading in the file (session or time-set record) then gives the wall-clock time
+of all records, also of those before it. The RTC's time is used as it is, without a time zone.
+Without any valid clock reading, the times are seconds since power-up.
 In candump output, events other than CAN frames are printed to stderr.
-IDs above 0x7FF are printed as extended IDs, because the log does not store the IDE bit.
+Extended IDs are printed with 8 hex digits, standard IDs with 3.
 
 The format is defined in joulemeter_firmware/Core/Src/user_logfmt.c (see also AGENTS.md section 2).
 """
@@ -24,6 +26,8 @@ HEADER_SIZE = 24
 CRC_OFFSET = BLOCK_SIZE - 4
 PAYLOAD_SIZE = CRC_OFFSET - HEADER_SIZE
 MAGIC = 0x474C4D4A  # "JMLG"
+VERSION = 1
+ID_EXTENDED = 0x80000000
 
 REC_CAN_FRAME = 0x01
 REC_SESSION = 0x02
@@ -34,6 +38,8 @@ REC_TIME_SET = 0x05
 HEADER = struct.Struct("<IBBHIIQ")  # magic, version, flags, used bytes, session ID, sequence, base timestamp
 RECORD_HEAD = struct.Struct("<BBi")  # type, length, timestamp offset (part of the length)
 DATETIME = struct.Struct("<HBBBBBHH")  # year, month, day, hour, minute, second, subsec_num, subsec_den
+UID = struct.Struct("<3I")
+SESSION_SIZE = 7 + DATETIME.size + UID.size
 
 # The STM32 CRC unit computes CRC-32/MPEG-2, which is zlib's CRC-32 without the bit reflection
 # and the final XOR. Reflecting the input bytes and the result lets zlib do the work at C speed.
@@ -80,11 +86,12 @@ def format_time(time_us):
 
 def describe_event(rec_type, payload, csv):
     """Returns (CSV type, text), or None if the payload is too short."""
-    if rec_type == REC_SESSION and len(payload) >= 7 + DATETIME.size:
+    if rec_type == REC_SESSION and len(payload) >= SESSION_SIZE:
         firmware, chunk, flags = struct.unpack_from("<IHB", payload)
+        panel = "".join(f"{word:08X}" for word in UID.unpack_from(payload, 7 + DATETIME.size))
         rtc = "valid" if flags & 0x01 else "not set"
-        return "session", (f"firmware {firmware} chunk {chunk} rtc {rtc}" if csv
-                           else f"session: firmware {firmware}, chunk {chunk}, rtc {rtc}")
+        return "session", (f"firmware {firmware} chunk {chunk} rtc {rtc} panel {panel}" if csv
+                           else f"session: firmware {firmware}, chunk {chunk}, rtc {rtc}, panel {panel}")
     if rec_type == REC_DROPPED and len(payload) >= 4:
         (count,) = struct.unpack_from("<I", payload)
         return "dropped", (f"{count}" if csv else f"dropped {count} records")
@@ -101,6 +108,10 @@ def describe_event(rec_type, payload, csv):
         text = f"{year:04d}-{month:02d}-{day:02d} {hour:02d}:{minute:02d}:{second:02d}"
         return "time_set", (text if csv else f"time set to {text}")
     return "unknown", (f"type 0x{rec_type:02X}" if csv else f"unknown record type 0x{rec_type:02X}")
+
+
+def format_id(can_id):
+    return f"{can_id & ~ID_EXTENDED:08X}" if can_id & ID_EXTENDED else f"{can_id:03X}"
 
 
 def parse_can_frame(payload):
@@ -122,34 +133,41 @@ def decode_file(path, csv):
         print(f"{path}: not a joulemeter log (block 0 is invalid)", file=sys.stderr)
         return False
 
+    if data[4] != VERSION:
+        print(f"{path}: log format version {data[4]} is not supported", file=sys.stderr)
+        return False
+
     entries = []
     wall_offset_us = 0  # Added to the power-up timestamps
-    valid = 0
-    while valid < blocks:
-        block = data[valid * BLOCK_SIZE:(valid + 1) * BLOCK_SIZE]
-        if not block_is_valid(block, session_id, valid):
-            break
+    valid = last_valid = 0
+    for index in range(blocks):
+        block = data[index * BLOCK_SIZE:(index + 1) * BLOCK_SIZE]
+        # The end of a file that was not trimmed holds old data with other session IDs.
+        if not block_is_valid(block, session_id, index):
+            continue
+        valid += 1
+        last_valid = index
         for rec_type, timestamp_us, payload in records(block):
-            if rec_type == REC_SESSION and len(payload) >= 7 + DATETIME.size and payload[6] & 0x01:
+            if rec_type == REC_SESSION and len(payload) >= SESSION_SIZE and payload[6] & 0x01:
                 wall_offset_us = epoch_us(DATETIME.unpack_from(payload, 7)) - timestamp_us
             elif rec_type == REC_TIME_SET and len(payload) >= DATETIME.size:
                 wall_offset_us = epoch_us(DATETIME.unpack_from(payload)) - timestamp_us
-            entries.append((timestamp_us + wall_offset_us, rec_type, payload))
-        valid += 1
-    print(f"{path}: {valid} valid blocks of {blocks}, session 0x{session_id:08X}", file=sys.stderr)
+            entries.append((timestamp_us, rec_type, payload))
+    damaged = last_valid + 1 - valid
+    print(f"{path}: {valid} valid blocks of {blocks}, {damaged} damaged, session 0x{session_id:08X}", file=sys.stderr)
 
     entries.sort(key=lambda entry: entry[0])  # Stable: equal times keep the logged order
-    for time_us, rec_type, payload in entries:
+    for timestamp_us, rec_type, payload in entries:
+        time_us = timestamp_us + wall_offset_us
         if rec_type == REC_CAN_FRAME:
             frame = parse_can_frame(payload)
             if frame is None:
                 continue
             can_id, frame_data = frame
             if csv:
-                print(f"{format_time(time_us)},frame,{can_id:X},{len(frame_data)},{frame_data.hex().upper()},")
+                print(f"{format_time(time_us)},frame,{format_id(can_id)},{len(frame_data)},{frame_data.hex().upper()},")
             else:
-                width = 8 if can_id > 0x7FF else 3
-                print(f"({format_time(time_us)}) can0 {can_id:0{width}X}#{frame_data.hex().upper()}")
+                print(f"({format_time(time_us)}) can0 {format_id(can_id)}#{frame_data.hex().upper()}")
         else:
             kind, text = describe_event(rec_type, payload, csv)
             if csv:

@@ -8,6 +8,7 @@
 
 #include <string.h>
 #include "user_can.h"
+#include "user_logfmt.h"
 #include "user_main.h"
 #include "user_time.h"
 
@@ -64,7 +65,7 @@ void HAL_CAN_RxFifo0MsgPendingCallback(CAN_HandleTypeDef *hcan) {
 		User_CAN_Frame *frame = &rx_buffer[head & (USER_CAN_RX_BUFFER_LEN - 1U)];
 		frame->timestamp_us = now;
 		if (header.IDE == CAN_ID_EXT) {
-			frame->id = header.ExtId;
+			frame->id = header.ExtId | LOGFMT_ID_EXT;
 		} else {
 			frame->id = header.StdId;
 		}

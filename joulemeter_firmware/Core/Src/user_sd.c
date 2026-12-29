@@ -2,6 +2,13 @@
  * user_sd.c
  *
  *  SPI mode as in the SD Physical Layer Simplified Specification, chapter 7.
+ *
+ *  CRC checking is turned on in the card (CMD59), so the card rejects damaged commands and
+ *  damaged write data. Single-sector reads are checked here. Both are repeated on an error.
+ *  Multi-block reads are not checked: they are only used for downloads, and the web app
+ *  checks the CRC-32 of every log block.
+ *  The CRC-16 comes from the CRC unit. The one in the SPI peripheral cannot be used: with DMA
+ *  it sends its own CRC on MOSI after a read, which the card can take for a command.
  */
 
 #include <string.h>
@@ -19,14 +26,20 @@
 #define CMD24	24U		// WRITE_BLOCK
 #define CMD55	55U		// APP_CMD
 #define CMD58	58U		// READ_OCR
+#define CMD59	59U		// CRC_ON_OFF
 #define ACMD41	(0x80U | 41U)	// SD_SEND_OP_COND, sent after CMD55
 #define APP_CMD_FLAG	0x80U
 
 #define R1_READY			0x00U
 #define R1_IDLE				0x01U
+#define R1_CRC_ERROR		0x08U
+#define R1_NO_RESPONSE		0x80U		// This bit is 0 in every response
 #define TOKEN_START_BLOCK	0xFEU
 #define DATA_RESPONSE_MASK	0x1FU
 #define DATA_ACCEPTED		0x05U
+#define DATA_CRC_ERROR		0x0BU
+#define DATA_CRC_POLYNOMIAL	0x1021U
+#define CRC_ATTEMPTS		3U
 #define OCR_CCS				0x40U		// In the first OCR byte: SDHC/SDXC, addressed by sector
 #define IF_COND_CHECK		0x1AAU		// 2.7-3.6 V, check pattern 0xAA
 #define ACMD41_HCS			0x40000000U
@@ -46,6 +59,12 @@ typedef enum {
 } Write_Phase;
 
 typedef enum {
+	RECEIVE_OK,
+	RECEIVE_CRC_ERROR,
+	RECEIVE_FAILED,
+} Receive_Result;
+
+typedef enum {
 	MULTI_OFF,
 	MULTI_IDLE,			// CMD18 running, between sectors
 	MULTI_TOKEN,		// Waiting for the next sector's start token
@@ -57,6 +76,10 @@ static const uint8_t ff_block[USER_SD_SECTOR_SIZE] = { [0 ... USER_SD_SECTOR_SIZ
 
 static bool ready;
 static Write_Phase write_phase;
+static const uint8_t *write_buf;
+static uint32_t write_sector;
+static uint16_t write_crc;
+static uint8_t write_attempts;
 static Multi_Phase multi_phase;
 static uint8_t *multi_buf;
 static uint32_t multi_token_since_ms;
@@ -141,18 +164,42 @@ static bool Wait_Byte(uint8_t wanted, uint32_t timeout_ms) {
 	return true;
 }
 
+// CRC-7 with the polynomial x^7 + x^3 + 1, in the upper 7 bits as the card expects it.
+static uint8_t Command_Crc(const uint8_t *frame, uint8_t len) {
+	uint8_t crc = 0;
+	for (uint8_t i = 0; i < len; i++) {
+		crc ^= frame[i];
+		for (uint8_t bit = 0; bit < 8U; bit++) crc = (uint8_t)((crc << 1) ^ ((crc & 0x80U) ? 0x12 : 0));
+	}
+	return crc;
+}
+
+// The logger uses the CRC unit with its default CRC-32 settings, so they are put back afterwards.
+static uint16_t Data_Crc(const uint8_t *data, uint32_t len) {
+	CRC_InitTypeDef crc32_settings = hcrc.Init;
+	hcrc.Init.DefaultPolynomialUse = DEFAULT_POLYNOMIAL_DISABLE;
+	hcrc.Init.DefaultInitValueUse = DEFAULT_INIT_VALUE_DISABLE;
+	hcrc.Init.GeneratingPolynomial = DATA_CRC_POLYNOMIAL;
+	hcrc.Init.CRCLength = CRC_POLYLENGTH_16B;
+	hcrc.Init.InitValue = 0;
+	HAL_CRC_Init(&hcrc);
+	uint16_t crc = (uint16_t)HAL_CRC_Calculate(&hcrc, (uint32_t *)(uintptr_t)data, len);
+	hcrc.Init = crc32_settings;
+	HAL_CRC_Init(&hcrc);
+	return crc;
+}
+
 static void Send_Frame(uint8_t cmd, uint32_t arg) {
-	// The CRC is checked only for CMD0 and CMD8 in SPI mode.
-	uint8_t crc = (cmd == CMD0) ? 0x95U : (cmd == CMD8) ? 0x87U : 0x01U;
 	uint8_t frame[6] = {
-		(uint8_t)(0x40U | cmd), (uint8_t)(arg >> 24), (uint8_t)(arg >> 16), (uint8_t)(arg >> 8), (uint8_t)arg, crc,
+		(uint8_t)(0x40U | cmd), (uint8_t)(arg >> 24), (uint8_t)(arg >> 16), (uint8_t)(arg >> 8), (uint8_t)arg,
 	};
+	frame[5] = Command_Crc(frame, 5) | 0x01U;		// End bit
 	Transmit(frame, sizeof frame);
 }
 
 static uint8_t Read_R1() {
 	uint8_t r1 = 0xFF;
-	for (uint8_t i = 0; i < 10U && (r1 & 0x80U); i++) r1 = Exchange(0xFF);
+	for (uint8_t i = 0; i < 10U && (r1 & R1_NO_RESPONSE); i++) r1 = Exchange(0xFF);
 	return r1;
 }
 
@@ -191,20 +238,26 @@ static uint8_t Send_Command(uint8_t cmd, uint32_t arg) {
 		cmd &= (uint8_t)~APP_CMD_FLAG;
 	}
 
-	Deselect();
-	Select();
-	if (cmd != CMD0 && !Wait_Byte(0xFF, WRITE_TIMEOUT_MS)) return 0xFF;
+	uint8_t r1 = 0xFF;
+	for (uint8_t i = 0; i < CRC_ATTEMPTS; i++) {
+		Deselect();
+		Select();
+		if (cmd != CMD0 && !Wait_Byte(0xFF, WRITE_TIMEOUT_MS)) return 0xFF;
 
-	Send_Frame(cmd, arg);
-	return Read_R1();
+		Send_Frame(cmd, arg);
+		r1 = Read_R1();
+		// A command with a CRC error was not carried out, so it can be sent again.
+		if ((r1 & R1_NO_RESPONSE) || !(r1 & R1_CRC_ERROR)) break;
+	}
+	return r1;
 }
 
-static bool Receive_Data(uint8_t *buf, uint16_t len) {
-	if (!Wait_Byte(TOKEN_START_BLOCK, READ_TIMEOUT_MS)) return false;
-	if (!Receive(buf, len)) return false;
-	Exchange(0xFF);		// CRC, not checked
-	Exchange(0xFF);
-	return true;
+static Receive_Result Receive_Data(uint8_t *buf, uint16_t len) {
+	if (!Wait_Byte(TOKEN_START_BLOCK, READ_TIMEOUT_MS)) return RECEIVE_FAILED;
+	if (!Receive(buf, len)) return RECEIVE_FAILED;
+	uint16_t crc = (uint16_t)(Exchange(0xFF) << 8);
+	crc |= Exchange(0xFF);
+	return crc == Data_Crc(buf, len) ? RECEIVE_OK : RECEIVE_CRC_ERROR;
 }
 
 static uint32_t Address(uint32_t sector) {
@@ -256,8 +309,11 @@ static bool Init_Card() {
 	}
 	if (!sector_addressing && Send_Command(CMD16, USER_SD_SECTOR_SIZE) != R1_READY) return false;
 
+	// Every SD card has CMD59. If it fails anyway, the card works without checking our CRCs.
+	Send_Command(CMD59, 1);
+
 	uint8_t csd[16];
-	if (Send_Command(CMD9, 0) != R1_READY || !Receive_Data(csd, sizeof csd)) return false;
+	if (Send_Command(CMD9, 0) != R1_READY || Receive_Data(csd, sizeof csd) != RECEIVE_OK) return false;
 	sector_count = Csd_Sector_Count(csd);
 	return true;
 }
@@ -294,8 +350,12 @@ bool User_SD_Read(uint8_t *buf, uint32_t sector, uint32_t count) {
 	if (!ready) return false;
 
 	for (; count > 0U; count--, sector++, buf += USER_SD_SECTOR_SIZE) {
-		if (Send_Command(CMD17, Address(sector)) != R1_READY) return Fail();
-		if (!Receive_Data(buf, USER_SD_SECTOR_SIZE)) return Fail();
+		Receive_Result result = RECEIVE_CRC_ERROR;
+		for (uint8_t i = 0; i < CRC_ATTEMPTS && result == RECEIVE_CRC_ERROR; i++) {
+			if (Send_Command(CMD17, Address(sector)) != R1_READY) return Fail();
+			result = Receive_Data(buf, USER_SD_SECTOR_SIZE);
+		}
+		if (result != RECEIVE_OK) return Fail();
 	}
 	Deselect();
 	return true;
@@ -309,15 +369,28 @@ static bool Programming_Succeeded() {
 	return r1 == R1_READY && r2 == 0U;
 }
 
-bool User_SD_WriteStart(const uint8_t *buf, uint32_t sector) {
-	if (!ready) return false;
-	if (Send_Command(CMD24, Address(sector)) != R1_READY) return Fail();
+static bool Send_Write_Block() {
+	if (Send_Command(CMD24, Address(write_sector)) != R1_READY) return Fail();
 
 	Exchange(0xFF);		// At least one byte gap before the data token
 	Exchange(TOKEN_START_BLOCK);
-	if (HAL_SPI_Transmit_DMA(&hspi1, buf, USER_SD_SECTOR_SIZE) != HAL_OK) return Fail();
+	if (HAL_SPI_Transmit_DMA(&hspi1, write_buf, USER_SD_SECTOR_SIZE) != HAL_OK) return Fail();
 	write_phase = WRITE_DMA;
 	busy_since_ms = HAL_GetTick();
+	write_attempts++;
+	return true;
+}
+
+bool User_SD_WriteStart(const uint8_t *buf, uint32_t sector) {
+	if (!ready) return false;
+	Claim_Bus();		// An unfinished write still needs the write_* variables
+	if (!ready) return false;
+
+	write_buf = buf;
+	write_sector = sector;
+	write_attempts = 0;
+	if (!Send_Write_Block()) return false;
+	write_crc = Data_Crc(buf, USER_SD_SECTOR_SIZE);		// While the DMA is sending
 	return true;
 }
 
@@ -328,9 +401,14 @@ static User_SD_State Finish_Data_Phase() {
 	}
 	if (hspi1.ErrorCode != HAL_SPI_ERROR_NONE) return Fail_State();
 
-	Exchange(0xFF);		// CRC, not checked
-	Exchange(0xFF);
-	if ((Exchange(0xFF) & DATA_RESPONSE_MASK) != DATA_ACCEPTED) return Fail_State();
+	Exchange((uint8_t)(write_crc >> 8));
+	Exchange((uint8_t)write_crc);
+	uint8_t response = Exchange(0xFF) & DATA_RESPONSE_MASK;
+	if (response == DATA_CRC_ERROR && write_attempts < CRC_ATTEMPTS) {
+		write_phase = WRITE_IDLE;		// Nothing was written
+		return Send_Write_Block() ? USER_SD_BUSY : USER_SD_ERROR;
+	}
+	if (response != DATA_ACCEPTED) return Fail_State();
 
 	busy_since_ms = HAL_GetTick();
 	Deselect();			// The card keeps programming while it is deselected
@@ -414,7 +492,7 @@ User_SD_State User_SD_ReadMultiPoll() {
 	case MULTI_DMA:
 		if (!Dma_Done()) return USER_SD_BUSY;
 		if (hspi1.ErrorCode != HAL_SPI_ERROR_NONE) return Fail_State();
-		Exchange(0xFF);		// CRC, not checked
+		Exchange(0xFF);		// CRC, not checked (see the top of the file)
 		Exchange(0xFF);
 		multi_phase = MULTI_IDLE;
 		return USER_SD_DONE;

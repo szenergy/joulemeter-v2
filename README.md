@@ -25,7 +25,7 @@ The PCB has a **micro-SD card slot**. The panel stores **every CAN message** see
 
 The board's **USB-C port** gives easy access to the recorded data and enables **real-time CAN monitoring**.
 
-The client is a **web app (WASM + PWA)**, so anyone on the team can use it without installing anything.
+The client is a **web app (PWA)**, so anyone on the team can use it without installing anything.
 The web app:
 
 - communicates with the Joulemeter over USB (Web Serial, desktop Chrome or Edge),
@@ -58,19 +58,29 @@ joulemeter_firmware/          STM32CubeIDE project
 ├── Core/Src/user_ina229.c    Configuration and reading of the two INA229s, power/energy integration
 ├── Core/Src/user_can.c       CAN RX interrupt and timestamped ring buffer, CAN TX
 ├── Core/Src/user_logger.c    SD card logger: sessions, block pool, file creation, raw sector writes
-├── Core/Src/user_logfmt.c    Log block and record format (pure C, shared with host tools)
+├── Core/Src/user_logfmt.c    Log block and record format (pure C, reference for the decoders)
 ├── Core/Src/user_sd.c        SD card SPI driver (DMA, multi-block reads)
 ├── Core/Src/user_usb.c       USB link: requests, live streams, file downloads
-├── Core/Src/user_usbproto.c  USB packet format (pure C, shared with the web app)
+├── Core/Src/user_usbproto.c  USB packet format (pure C, ported to TypeScript in the web app)
 ├── INA229/                   Third-party INA229 SPI driver (github.com/neuphil/INA229_driver)
 ├── FATFS/                    Filesystem glue library
 ├── USB_DEVICE/               USB CDC (virtual COM port) device stack
 └── Middlewares/, Drivers/    ST HAL, USB device library, FatFs
-tests/                        Host unit tests for the pure C modules (`make`)
+tests/                        Host tests (`make`): pure C modules, decoder, and the SD / logger / USB code on a simulated panel
+webapp/                       Web app (TypeScript, React, Vite, bun)
 tools/jmlog_decode.py         SD log → candump text or CSV (Python 3, standard library only)
 ```
 
-The web app does not exist yet. It will live in its own top-level folder (for example `webapp/`).
+### Working on the web app
+
+It needs [bun](https://bun.sh), and gcc and make for the simulated panel. In `webapp/`:
+
+- `bun install`, then `bun run dev` starts the app in development mode.
+- `bun run sim` starts the **simulated panel**: the real firmware code on the PC, with a simulated SD card and car. "Connect simulated panel" in the app connects to it.
+  Commands such as `off` (car supply), `card out` and `unplug` can be typed while it runs.
+- `bun test` and `bun run typecheck` check the code, and `./build.sh` publishes it to GitHub Pages.
+
+The app can connect to a panel and shows its status and live values. The file, export and live CAN pages are not written yet.
 
 ## Firmware behaviour
 
@@ -83,12 +93,12 @@ The web app does not exist yet. It will live in its own top-level folder (for ex
   Power is `V × I`, and energy is integrated as a 64-bit integer in nJ over the measured time since the previous tick, so regenerative energy is subtracted.
 - A CAN frame is sent on every tick (see below).
 - CAN1 accepts all messages. Every received frame is timestamped (µs) and put in a 256-frame ring buffer.
-- The logger writes every received frame, and the panel's own energy frames, to the SD card. Each power-up creates `log_YYYYMMDD_HHmmss.bin`
+- The logger writes every received frame, and the panel's own energy frames, to the SD card while the car supply is present, or when it is started from the web app. Each session creates `log_YYYYMMDD_HHmmss.bin`
   (or `log_notime_NNNNNN.bin` without a valid RTC) in 64 MB chunks. Data reaches the card at least once per second, so a power cut loses at most about 1 s.
-  Short sessions are trimmed at the next power-up, and the oldest logs are deleted when the card is full. CAN error states are logged too.
+  Transfers to and from the card are CRC-checked and repeated on an error. Short sessions are trimmed when they end, or at the next power-up after a power cut, and the oldest logs are deleted when the card is full. CAN error states are logged too.
   Decode a log with `python3 tools/jmlog_decode.py [--csv] log_….bin`. The format and the design are described in AGENTS.md section 2. Not tested on hardware yet.
 - The RTC runs from the 32.768 kHz crystal and is kept on VBAT. It is only set to the default date if it was never set with `User_RTC_Set()` (a backup register marks it valid).
-- USB enumerates as a CDC virtual COM port, but no protocol is implemented.
+- USB is a CDC virtual COM port with a binary protocol for the web app: status, clock, file list, downloads, live CAN frames and joulemeter values, start / stop logging (AGENTS.md section 3). Not tested on hardware yet.
 
 ### CAN output
 
