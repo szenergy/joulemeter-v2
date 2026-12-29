@@ -7,6 +7,17 @@ export function webSerialSupported(): boolean {
   return "serial" in navigator;
 }
 
+const OPEN_FAILED =
+  "The port could not be opened. Close other tabs and programs that use it. On Linux, your user needs access to serial ports (usually the dialout group).";
+
+/** A panel that the user allowed before needs no dialog. */
+export async function allowedPorts(): Promise<SerialPort[]> {
+  return (await navigator.serial.getPorts()).filter((port) => {
+    const { usbVendorId, usbProductId } = port.getInfo();
+    return usbVendorId === PANEL_USB_FILTER.usbVendorId && usbProductId === PANEL_USB_FILTER.usbProductId;
+  });
+}
+
 export class WebSerialPort implements PanelPort {
   private reader: ReadableStreamDefaultReader<Uint8Array> | null = null;
   private writer: WritableStreamDefaultWriter<Uint8Array> | null = null;
@@ -18,7 +29,11 @@ export class WebSerialPort implements PanelPort {
   async open(onData: (bytes: Uint8Array) => void, onLost: (reason: string) => void): Promise<void> {
     this.closing = false;
     // USB has no baud rate, but the API needs one. The default buffer of 255 bytes would slow down downloads.
-    await this.port.open({ baudRate: 115200, bufferSize: 1 << 20 });
+    try {
+      await this.port.open({ baudRate: 115200, bufferSize: 1 << 20 });
+    } catch (error) {
+      throw new Error(OPEN_FAILED, { cause: error });
+    }
     try {
       // DTR can still be on after a crashed tab, and only a rising edge resets the panel's side.
       await this.port.setSignals({ dataTerminalReady: false });

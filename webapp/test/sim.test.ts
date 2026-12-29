@@ -5,6 +5,8 @@ import { SimPanel } from "../dev/sim-panel.ts";
 import type { LogRecord } from "../src/core/logfmt.ts";
 import { CardState, LogState, StreamMask, type Live } from "../src/core/usbproto.ts";
 import { PanelClient } from "../src/link/client.ts";
+import { downloadFile, type PanelLink } from "../src/link/download.ts";
+import { scanLogFile } from "../src/core/logfile.ts";
 import type { PanelPort } from "../src/link/port.ts";
 
 let panel: SimPanel;
@@ -67,5 +69,41 @@ test("connect, start logging, stream, set the clock, stop", async () => {
   expect(await client.getStatus()).toMatchObject({ logState: LogState.idle, carSessionBlocked: true });
   const files = await client.listFiles();
   expect(files).toMatchObject([{ name: "log_notime_000001.bin", beingWritten: false, session: { chunkIndex: 0 } }]);
+  await client.close();
+}, 20_000);
+
+test("download the file being written, and again after the session ended", async () => {
+  const client = new PanelClient(port);
+  await client.connect();
+  const link: PanelLink = { whenReady: async () => client, restart: () => {} };
+  const get = async (name: string) => {
+    const file = (await client.listFiles()).find((f) => f.name === name)!;
+    let data = new Uint8Array(file.size + 1_000_000);
+    let size = 0;
+    const sink = {
+      async write(position: number, part: Uint8Array) {
+        data.set(part, position);
+        size = Math.max(size, position + part.length);
+      },
+    };
+    const result = await downloadFile(link, file, sink, { signal: new AbortController().signal });
+    expect(result).toMatchObject({ incomplete: null, damagedBlocks: 0 });
+    return { file, info: await scanLogFile(new Blob([data.subarray(0, size)])) };
+  };
+
+  await client.startLogging();
+  await until(async () => (await client.getStatus()).fileBlocks > 20);
+  const { fileName } = await client.getStatus();
+  const during = await get(fileName);
+  expect(during.file.beingWritten).toBe(true);
+  expect(during.info.validBlocks).toBe(during.info.blocks);
+  expect((await client.getStatus()).fileName).toBe(fileName);
+
+  await client.stopLogging();
+  await until(async () => (await client.getStatus()).fileName === "");
+  const after = await get(fileName);
+  expect(after.file.beingWritten).toBe(false);
+  expect(after.info.sessionId).toBe(during.info.sessionId);
+  expect(after.info.blocks).toBeGreaterThanOrEqual(during.info.blocks);
   await client.close();
 }, 20_000);

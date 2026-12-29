@@ -80,7 +80,7 @@ It needs [bun](https://bun.sh), and gcc and make for the simulated panel. In `we
   Commands such as `off` (car supply), `card out` and `unplug` can be typed while it runs.
 - `bun test` and `bun run typecheck` check the code, and `./build.sh` publishes it to GitHub Pages.
 
-The app can connect to a panel and shows its status and live values. The file, export and live CAN pages are not written yet.
+The app shows the panel's status and live values, sets its clock, starts and stops logging, shows the live CAN traffic (decoded with a DBC file), downloads logs and exports them as decoded CSV or xlsx, or as raw CSV or candump.
 
 ## Firmware behaviour
 

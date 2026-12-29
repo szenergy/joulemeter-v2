@@ -1,121 +1,88 @@
 import { useRegisterSW } from "virtual:pwa-register/react";
-import type { ReactNode } from "react";
-import { CardState, LogState, type Status } from "./core/usbproto.ts";
-import { PANEL_USB_FILTER, WebSerialPort, webSerialSupported } from "./link/serial-port.ts";
-import { SimPort } from "./link/sim-port.ts";
-import { usePanel } from "./use-panel.ts";
+import { useState } from "react";
+import { FilesPage } from "./FilesPage.tsx";
+import { LivePage } from "./LivePage.tsx";
+import { StatusPage } from "./StatusPage.tsx";
+import type { ConnectionState } from "./link/connection.ts";
+import { webSerialSupported } from "./link/serial-port.ts";
+import { connectSerial, connectSimulated, panel } from "./panel.ts";
+import { useStore } from "./store.ts";
+import { TransferBar } from "./TransferBar.tsx";
+import { transfer } from "./transfers.ts";
 
-const two = (n: number) => String(n).padStart(2, "0");
+const PAGES = { status: "Status", live: "Live CAN", files: "Files" } as const;
+
+const STATE_TEXT: Record<ConnectionState, string> = {
+  closed: "Not connected",
+  connecting: "Connecting…",
+  ready: "Connected",
+  notAnswering: "The panel does not answer, trying again…",
+  lost: "Connection lost, trying again…",
+};
 
 export function App() {
-  const { connection, status, live, connect, disconnect } = usePanel();
+  const [page, setPage] = useState<keyof typeof PAGES>("status");
+  const state = useStore(panel.store, (s) => s.state);
+  const message = useStore(panel.store, (s) => s.message);
+  const busy = useStore(transfer, (t) => t !== null);
   const {
     offlineReady: [offlineReady],
     needRefresh: [updateReady],
     updateServiceWorker,
   } = useRegisterSW();
 
-  const connectSerial = async () => {
-    let port: SerialPort;
-    try {
-      port = await navigator.serial.requestPort({ filters: [PANEL_USB_FILTER] });
-    } catch {
-      return; // The user closed the browser's dialog
-    }
-    await connect(new WebSerialPort(port));
-  };
-
   return (
     <>
       <header>
         <h1>Joulemeter</h1>
-        {connection.state === "ready" ? (
-          <button onClick={disconnect}>Disconnect</button>
-        ) : (
-          <div className="actions">
-            {import.meta.env.DEV && (
-              <button disabled={connection.state === "connecting"} onClick={() => connect(new SimPort())}>
-                Connect simulated panel
-              </button>
-            )}
-            <button className="primary" disabled={connection.state === "connecting" || !webSerialSupported()} onClick={connectSerial}>
-              {connection.state === "connecting" ? "Connecting…" : "Connect panel"}
+        <nav>
+          {Object.entries(PAGES).map(([key, title]) => (
+            <button key={key} aria-current={page === key ? "page" : undefined} onClick={() => setPage(key as keyof typeof PAGES)}>
+              {title}
             </button>
-          </div>
-        )}
+          ))}
+        </nav>
+        <div className="actions">
+          <span className={`state ${state}`} role="status">
+            {STATE_TEXT[state]}
+          </span>
+          {state === "closed" ? (
+            <>
+              {import.meta.env.DEV && <button onClick={connectSimulated}>Connect simulated panel</button>}
+              <button className="primary" disabled={!webSerialSupported()} onClick={connectSerial}>
+                Connect panel
+              </button>
+            </>
+          ) : (
+            <button onClick={() => panel.disconnect()}>Disconnect</button>
+          )}
+        </div>
       </header>
 
       <main>
-        {!webSerialSupported() && <p className="notice error">This browser cannot use serial ports. Open the app in Chrome, Edge or Opera on a computer.</p>}
-        {connection.state === "closed" && connection.message && (
+        {!webSerialSupported() && (
+          <p className="notice error">This browser cannot use serial ports. Open the app in Chrome, Edge or Opera on a computer.</p>
+        )}
+        {message && (
           <p className="notice error" role="alert">
-            {connection.message}
+            {message}
           </p>
         )}
-        {connection.state !== "ready" && <p className="empty">Plug the panel in with a USB cable, then connect to see its status.</p>}
-        {connection.state === "ready" && (
-          <>
-            <section>
-              <h2>Live values</h2>
-              <dl>
-                <Value label="Voltage">{live ? `${live.voltage.toFixed(2)} V` : "–"}</Value>
-                <Value label="Current">{live ? `${live.current.toFixed(3)} A` : "–"}</Value>
-                <Value label="Power">{live ? `${live.power.toFixed(1)} W` : "–"}</Value>
-                <Value label="Energy">{live ? `${live.energy.toFixed(1)} J` : "–"}</Value>
-              </dl>
-            </section>
-            {status && <StatusSection status={status} />}
-            <p className="details">
-              Panel {connection.hello.panelId}, firmware {connection.hello.firmwareVersion}
-            </p>
-          </>
-        )}
+        <TransferBar />
+        {page === "status" && <StatusPage />}
+        {page === "live" && <LivePage />}
+        {page === "files" && <FilesPage />}
       </main>
 
       <footer>
         <span>Version {__APP_VERSION__}</span>
         {offlineReady && <span>Ready for offline use</span>}
-        {updateReady && <button onClick={() => updateServiceWorker(true)}>Install the new version</button>}
+        {updateReady && (
+          <button disabled={busy} onClick={() => updateServiceWorker(true)}>
+            Install the new version
+          </button>
+        )}
       </footer>
     </>
-  );
-}
-
-function StatusSection({ status }: { status: Status }) {
-  const { rtc } = status;
-  const clock = `${rtc.year}-${two(rtc.month)}-${two(rtc.day)} ${two(rtc.hour)}:${two(rtc.minute)}:${two(rtc.second)}`;
-  const card = { [CardState.none]: "No card", [CardState.error]: "Not readable", [CardState.ready]: "Ready" }[status.cardState] ?? "Unknown";
-  const gigabytes = (bytes: number) => `${(bytes / 1e9).toFixed(2)} GB`;
-  return (
-    <section>
-      <h2>Panel</h2>
-      <dl className="wide">
-        <Value label="Logging">{loggingText(status)}</Value>
-        <Value label="Current file">{status.fileName || "–"}</Value>
-        <Value label="Clock">{status.rtcValid ? clock : "Not set"}</Value>
-        <Value label="Car supply">{status.carSupply ? "On" : "Off"}</Value>
-        <Value label="SD card">{card}</Value>
-        <Value label="Free space">{status.cardState === CardState.ready ? `${gigabytes(status.cardFreeBytes)} of ${gigabytes(status.cardTotalBytes)}` : "–"}</Value>
-      </dl>
-    </section>
-  );
-}
-
-/** The logger also reports a session when there is no card, so only a current file means that data is saved. */
-function loggingText(status: Status): string {
-  if (status.fileName) return status.logState === LogState.manual ? "Recording, started from the app" : "Recording";
-  if (status.cardState === CardState.none) return "Not recording: no SD card";
-  if (status.cardState === CardState.error) return "Not recording: the SD card is not readable";
-  if (status.carSessionBlocked) return "Not recording: stopped until the car is switched off and on";
-  if (status.logState === LogState.idle) return "Not recording: the car is off";
-  return "Not recording yet";
-}
-
-function Value({ label, children }: { label: string; children: ReactNode }) {
-  return (
-    <div>
-      <dt>{label}</dt>
-      <dd>{children}</dd>
-    </div>
   );
 }

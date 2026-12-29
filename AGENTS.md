@@ -373,7 +373,7 @@ The panel logs only while the **car supply is present**, or when a session was *
   a sample log, one packet of every USB message type with its expected field values, and the numbers of all enums (message types, error codes, states, results).
   - `bun test` must decode all of it to the expected values, and encode every request to exactly the same bytes.
   - `make` in `tests/` writes the test data again and fails if it differs from the committed files. So building the web app needs no C compiler. This only works if both are run, so a GitHub Actions job runs both on every push.
-  - Expected values for decoded DBC signals come from `cantools` (generated once, committed), not from our own code. A small synthetic DBC covers what the test DBC does not have: float signals, offsets, signals over 32 bits.
+  - Expected values for decoded DBC signals and exports come from `cantools` (`uv run tests/make_dbc_fixtures.py` and `make_table_fixtures.py`, the results are committed), not from our own code. A small synthetic DBC covers what the test DBC does not have: float signals, offsets, signals over 32 bits.
 - **Connection:**
   - `navigator.serial.requestPort` with the panel's USB IDs as the filter, then `HELLO` to check that it is really a joulemeter and that the protocol version matches. A panel that was allowed before is found with `getPorts()` and the `connect` event, without a new dialog.
   - Before `HELLO`, DTR is set to false and then to true, because it can already be on after a crashed tab, and only a rising edge resets the panel. The end of an old packet (up to about 4 KB) can still arrive: the parser skips it without an error message.
@@ -382,7 +382,7 @@ The panel logs only while the **car supply is present**, or when a session was *
   - When a laptop sleeps, the panel ends the streams and the download **without an end packet**. So after a timeout, a lost port or a wake-up, the app connects again, switches the streams back on, and continues a download from the last good block.
   - If the port cannot be opened, the app says why this usually happens: another tab or program uses it, or on Linux the user has no access.
 - **Linux:** the serial port needs access rights (usually the `dialout` group), and ModemManager can hold the port for a few seconds after plugging in. `webapp/` has a udev rule for both (`uaccess` and `ID_MM_DEVICE_IGNORE`), and the "cannot open" message links to it. Windows and macOS need nothing.
-- **Status page:** RTC time compared with the PC's clock, card state, free space, car supply, logging state (and whether the car or the web app started it) with Start / Stop buttons, current file, CAN error state, live joulemeter values.
+- **Status page:** RTC time compared with the PC's clock, card state, free space, car supply, logging state (and whether the car or the web app started it) with Start / Stop buttons, current file and when the recording started (from the name of its first file), CAN error state, live joulemeter values.
   "Recording" is shown only when there is a current file and its block count grows. Otherwise the page says **"not recording"** and why: no card, card error, no car supply, or stopped with `LOG_STOP` until the car is switched off and on. The logger state alone is not enough: it also says "started by the car supply" when there is no card.
   The clock can be set with one button, and optionally automatically on connect when it is off by more than 2 s. The RTC holds the PC's **local** time, the same as the old log names. `SET_TIME` has no sub-seconds, so it is sent at the start of a PC second.
 - **Files page:** the list of logs, grouped by session ID and sorted by chunk index. A session can have a `log_notime_…` first chunk and dated later ones, so the names are not used for this.
@@ -392,7 +392,8 @@ The panel logs only while the **car supply is present**, or when a session was *
   - The browser puts the data in the real file only when it is closed. So after a cancel or a lost connection, the app closes the partial file and says that it is incomplete.
   - A log on the panel is exported in two steps: download, then export from the downloaded file.
   - `.bin` files from a card reader can be opened directly.
-- **Live page:** one row per CAN ID: message name from the DBC, count, rate, last data and the decoded signals (value tables shown as text). It can be paused.
+- **Live page:** one row per CAN ID with the message name from the DBC, last data, rate and count, and below it a card for each message with its decoded signals (value tables shown as text). It can be paused.
+  The button with the name of the active DBC opens a dialog with the loaded DBC files. The export form uses the same one.
 - **DBC:** read by a small parser of our own, which uses only the messages, signals, value tables and signal types and skips everything else. Decoding supports Intel and Motorola byte order, signed and unsigned, factor, offset, unit, value tables (`VAL_`) and float signals (`SIG_VALTYPE_`). Extended IDs have bit 31 set in the DBC, the same as in the log, so the IDs are compared as they are.
   It must cope with CRLF, Windows-1252 text (`°C`), comments over several lines, the `VECTOR__INDEPENDENT_SIG_MSG` pseudo-message, frames shorter than the DBC says (their missing signals stay empty), and signals with factor 0 such as `RESERVED` (skipped).
   Multiplexed signals are not decoded yet, so the app warns if a DBC has them instead of showing wrong values.
@@ -405,6 +406,7 @@ The panel logs only while the **car supply is present**, or when a session was *
   - The RTC time is a plain local time without a time zone. In JavaScript it is only handled with `Date.UTC` and the `getUTC…` functions, so the time zone of the PC never changes it.
   - Records are only slightly out of order (frames wait in the RX ring), so they are sorted in a small window, not all in RAM.
 - **Exports** (chunks of one session are joined in chunk order). If a chunk is missing, the export shows the gap: old values are not held across it, and it is listed as an event. The first chunks of a long session are the first to be deleted from a full card.
+  After an export, the app says what is not in the table: frames whose ID the DBC does not have, missing parts, damaged blocks, and frames that the panel lost. A CSV has no place for events, so only the xlsx lists them.
   - **Decoded CSV / xlsx**, two layouts the user picks:
     - **Fixed rate** (default 20 Hz, selectable): one row per time step, each column holding the last received value. Empty until the message is first received (the old export has zeros there).
     - **Per frame:** one row per received frame, with that message's signals filled in.
@@ -444,18 +446,20 @@ Firmware (the ticked code items are written and build, but are **not tested on h
 
 Web app (`webapp/`):
 - [x] **[P0]** Project setup: React, Vite, TypeScript, bun, PWA. Works offline after one visit (checked in a Chromium browser).
-- [ ] **[P0]** Web worker for decoding and exports.
+- [x] **[P0]** Web worker for decoding and exports (`worker.ts`).
 - [ ] **[P1]** First deployment with `webapp/build.sh` (written, not run yet: the repository has no remote).
 - [x] **[P0]** Simulated panel as a program: `tests/sim/sim_panel.c`, with stdin/stdout as the USB link, a disk image file, and a made-up CAN bus with the messages of the test DBC. `bun run sim` in `webapp/` connects it to the app over a WebSocket (`webapp/dev/`).
 - [x] **[P0]** Test data in `tests/fixtures/`: the sample log from `tests/make_sample_log.c`, and every USB message with its expected values from `tests/make_usb_packets.c`. `make` checks that the committed files are up to date, `make fixtures` writes them again.
 - [x] **[P0]** `logfmt.ts` and `usbproto.ts` with `bun test`: the sample log must match `tests/expected_decode.txt`, and the USB packets must match in both directions.
-- [ ] **[P0]** Connection (states, timeouts, reconnect, see "Connection"), tested with the fake panel. Status page with "not recording" reasons, set clock, start / stop logging.
-      A basic version exists: connect, `HELLO`, request timeouts, status with "not recording" reasons, live values. Missing: the "not answering" state, automatic reconnect, the fake panel, and the buttons for the clock and logging.
-- [ ] **[P0]** Files page: list and download `.bin` (with block checks, progress, cancel, resume, and the file being written), open local `.bin` files. Port opened with `bufferSize` 1 MiB.
-- [ ] **[P0]** Raw CSV / candump export (`rawexport.ts` is written and tested, the page is missing).
-- [ ] **[P0]** Live page with raw frames, live joulemeter values.
-- [ ] **[P1]** DBC parser (`dbc.ts`) and loading, signal decoding, per-car DBC selection, decoded live view.
-- [ ] **[P1]** Exports: decoded CSV (both layouts, both CSV formats), session chunk joining and gaps, then xlsx. The xlsx writer streams to disk: check the memory use with a full 64 MB chunk, and open the result in Excel and LibreOffice. Tests against `tests/expected_decode.txt` and against a decoded sample with `tests/samples/SZElectron_2027.dbc`.
+- [x] **[P0]** Connection (states, timeouts, reconnect, see "Connection"), tested with the fake panel. Status page with "not recording" reasons, set clock, start / stop logging.
+      Web Serial itself (`serial-port.ts`) is not tested, it needs a real panel.
+- [x] **[P0]** Files page: list and download `.bin` (with block checks, progress, cancel, resume, and the file being written), open local `.bin` files. Port opened with `bufferSize` 1 MiB.
+- [x] **[P0]** Raw CSV / candump export.
+- [x] **[P0]** Live page with raw frames. (The live joulemeter values are on the status page.)
+- [x] **[P1]** DBC parser (`dbc.ts`) and loading, signal decoding, per-car DBC selection, decoded live view.
+- [x] **[P1]** Decoded exports (`tableexport.ts`, `xlsx.ts`, `zip.ts`): CSV and xlsx, both layouts, both CSV formats, chunk joining and gaps. Checked against tables made in Python with `cantools` from a log of the simulated panel (`uv run tests/make_table_fixtures.py`, the result is committed).
+      A full 64 MB chunk takes about 15–30 s and under 100 MB of RAM. The xlsx files open in openpyxl and in OnlyOffice's converter.
+- [ ] **[P1]** Open an exported xlsx in Excel and LibreOffice, and a Hungarian CSV in a Hungarian Excel.
 - [ ] **[P1]** GitHub Actions: `make` in `tests/` and `bun test`. The udev rule for Linux.
 - [ ] **[P0]** When a PCB is ready, before anything else: connect, status, list and one checked download on the real panel, on Windows and Linux.
 - [ ] **[P2]** Plots, live and from logs.

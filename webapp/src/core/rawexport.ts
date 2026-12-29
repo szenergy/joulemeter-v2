@@ -1,7 +1,7 @@
 /** Undecoded frames as candump text or CSV, the same output as tools/jmlog_decode.py. */
 
 import { ID_EXTENDED, type LogRecord } from "./logfmt.ts";
-import { readLogFile, scanLogFile } from "./logfile.ts";
+import { readLogFiles, type OnProgress } from "./logfile.ts";
 
 export type RawFormat = "candump" | "csv";
 
@@ -24,7 +24,8 @@ function hexBytes(data: Uint8Array): string {
 
 const two = (n: number) => String(n).padStart(2, "0");
 
-function csvEvent(record: Exclude<LogRecord, { kind: "frame" }>): [type: string, info: string] {
+/** Also for the events of the decoded exports. */
+export function describeEvent(record: Exclude<LogRecord, { kind: "frame" }>): [type: string, info: string] {
   switch (record.kind) {
     case "session":
       return ["session", `firmware ${record.firmwareVersion} chunk ${record.chunkIndex} rtc ${record.rtc ? "valid" : "not set"} panel ${record.panelId}`];
@@ -56,15 +57,14 @@ export function formatRawRecord(record: LogRecord, format: RawFormat, clockOffse
     return format === "csv" ? `${time},frame,${id},${record.data.length},${data},\n` : `(${time}) can0 ${id}#${data}\n`;
   }
   if (format === "candump") return "";
-  const [type, info] = csvEvent(record);
+  const [type, info] = describeEvent(record);
   return `${time},${type},,,,${info}\n`;
 }
 
-/** Yields the text in pieces of about 64 KB. */
-export async function* exportRaw(file: Blob, format: RawFormat): AsyncGenerator<string> {
-  const { clockOffsetUs } = await scanLogFile(file);
+/** The chunks of one session, in order. Yields the text in pieces of about 64 KB. */
+export async function* exportRaw(files: Blob[], format: RawFormat, clockOffsetUs: number | null, onProgress?: OnProgress): AsyncGenerator<string> {
   let text = format === "csv" ? RAW_CSV_HEADER : "";
-  for await (const record of readLogFile(file)) {
+  for await (const record of readLogFiles(files, onProgress)) {
     text += formatRawRecord(record, format, clockOffsetUs ?? 0);
     if (text.length > 65536) {
       yield text;

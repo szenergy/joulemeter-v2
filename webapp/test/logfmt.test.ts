@@ -10,7 +10,7 @@ const expected = (await Bun.file(`${TESTS}/expected_decode.txt`).text()).split("
 
 async function exportText(format: RawFormat): Promise<string[]> {
   let text = "";
-  for await (const part of exportRaw(sample, format)) text += part;
+  for await (const part of exportRaw([sample], format, (await scanLogFile(sample)).clockOffsetUs)) text += part;
   return text.trimEnd().split("\n");
 }
 
@@ -30,6 +30,7 @@ test("a file scan finds the session, the damaged block and the last clock readin
   const info = await scanLogFile(sample);
   expect(info).toMatchObject({ sessionId: 0x1234abcd, blocks: 6, validBlocks: 4, damagedBlocks: 1 });
   expect(info.session).toMatchObject({ firmwareVersion: 1, chunkIndex: 0, panelId: "0029003A3338510536343938" });
+  expect(info).toMatchObject({ firstUs: 2_050_000, lastUs: 5_001_000_000 });
   expect(info.clockOffsetUs).toBe(Date.UTC(2026, 11, 16, 14) * 1000 - 5_000_500_000);
 });
 

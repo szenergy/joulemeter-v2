@@ -7,6 +7,7 @@ export default defineConfig({
   base: "./", // Works in any folder of GitHub Pages
   define: { __APP_VERSION__: JSON.stringify(version) },
   build: { target: "es2023" },
+  worker: { format: "es" },
   plugins: [
     react(),
     VitePWA({

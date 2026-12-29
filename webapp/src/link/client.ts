@@ -3,15 +3,19 @@
 import type { LogRecord } from "../core/logfmt.ts";
 import {
   ErrorCode, HELLO_MAGIC, MessageType, PacketParser, REPLY, VERSION_MAJOR, bytePayload, encodePacket, listFilesPayload, parseCanBatch,
-  parseError, parseFileList, parseHello, parseLive, parseStatus, setTimePayload, type FileEntry, type Hello, type Live, type Packet, type Status,
+  parseError, parseFileList, parseHello, parseLive, parseReadMessage, parseStatus, readFilePayload, setTimePayload, type FileEntry, type Hello, type Live, type Packet, type ReadMessage, type Status,
 } from "../core/usbproto.ts";
 import type { DateTime } from "../core/logfmt.ts";
 import type { PanelPort } from "./port.ts";
 
-const REQUEST_TIMEOUT_MS = 5000;
-/** The panel can be busy with the card for a few seconds after power-up. */
-const HELLO_TIMEOUT_MS = 10_000;
-const HELLO_REPEAT_MS = 1000;
+export interface LinkTimings {
+  /** Also the longest wait for the next data packet of a download. */
+  requestTimeoutMs: number;
+  /** The panel can be busy with the card for a few seconds after power-up. */
+  helloTimeoutMs: number;
+  helloRepeatMs: number;
+}
+export const DEFAULT_TIMINGS: LinkTimings = { requestTimeoutMs: 5000, helloTimeoutMs: 10_000, helloRepeatMs: 1000 };
 
 const ERROR_TEXT: Record<number, string> = {
   [ErrorCode.unknownType]: "The panel's firmware does not know this request.",
@@ -36,6 +40,7 @@ export class TimeoutError extends Error {
   }
 }
 export class NotAPanelError extends Error {}
+export class ConnectionLostError extends Error {}
 
 export interface StreamHandlers {
   onLive?: (live: Live) => void;
@@ -43,11 +48,16 @@ export interface StreamHandlers {
   onLost?: (reason: string) => void;
 }
 
+export type ReadData = Extract<ReadMessage, { kind: "data" }>;
+export type ReadEnd = Extract<ReadMessage, { kind: "end" }>;
+
 interface Waiting {
   type: number;
-  resolve: (packet: Packet) => void;
+  /** Returns true when the request is finished. */
+  receive: (packet: Packet) => boolean;
   reject: (error: Error) => void;
   timer: ReturnType<typeof setTimeout>;
+  timeoutMs: number;
 }
 
 export class PanelClient {
@@ -58,6 +68,7 @@ export class PanelClient {
   constructor(
     private readonly port: PanelPort,
     private readonly handlers: StreamHandlers = {},
+    private readonly timings: LinkTimings = DEFAULT_TIMINGS,
   ) {}
 
   /** Opens the port and checks that a panel with the right protocol version answers. */
@@ -65,7 +76,7 @@ export class PanelClient {
     await this.port.open(
       (bytes) => this.receive(bytes),
       (reason) => {
-        this.failAll(new Error(reason));
+        this.failAll(new ConnectionLostError(reason));
         this.handlers.onLost?.(reason);
       },
     );
@@ -78,10 +89,10 @@ export class PanelClient {
   }
 
   private async hello(): Promise<Hello> {
-    const end = Date.now() + HELLO_TIMEOUT_MS;
+    const end = Date.now() + this.timings.helloTimeoutMs;
     for (;;) {
       try {
-        const hello = parseHello(await this.request(MessageType.hello, undefined, HELLO_REPEAT_MS));
+        const hello = parseHello(await this.request(MessageType.hello, undefined, this.timings.helloRepeatMs));
         if (hello.magic !== HELLO_MAGIC) throw new NotAPanelError("This device is not a joulemeter panel.");
         if (hello.versionMajor !== VERSION_MAJOR) {
           const older = hello.versionMajor < VERSION_MAJOR ? "The panel's firmware" : "This app";
@@ -95,7 +106,7 @@ export class PanelClient {
   }
 
   async close(): Promise<void> {
-    this.failAll(new Error("The connection was closed."));
+    this.failAll(new ConnectionLostError("The connection was closed."));
     await this.port.close();
   }
 
@@ -130,13 +141,43 @@ export class PanelClient {
     await this.request(MessageType.logStop);
   }
 
-  request(type: number, payload?: Uint8Array, timeoutMs = REQUEST_TIMEOUT_MS): Promise<Packet> {
-    const id = this.nextId();
-    return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => this.settle(id)?.reject(new TimeoutError()), timeoutMs);
-      this.waiting.set(id, { type, resolve, reject, timer });
-      this.port.write(encodePacket(type, id, payload)).catch((error: Error) => this.settle(id)?.reject(error));
+  /**
+   * Reads blocks of a file, until the end packet. A longer pause than the timeout is an error: when a
+   * laptop sleeps, the panel ends the read without an end packet. Aborting ends it with "cancelled".
+   */
+  readFile(name: string, firstBlock: number, blockCount: number, onData: (data: ReadData) => void, signal?: AbortSignal): Promise<ReadEnd> {
+    let id = 0;
+    const cancel = () => void this.request(MessageType.cancel, bytePayload(id)).catch(() => {});
+    const { promise, resolve, reject } = Promise.withResolvers<ReadEnd>();
+    id = this.send(MessageType.readFile, readFilePayload(name, firstBlock, blockCount), this.timings.requestTimeoutMs, reject, (packet) => {
+      const message = parseReadMessage(packet);
+      if (message.kind === "data") onData(message);
+      else resolve(message);
+      return message.kind === "end";
     });
+    if (signal?.aborted) cancel();
+    signal?.addEventListener("abort", cancel);
+    return promise.finally(() => signal?.removeEventListener("abort", cancel));
+  }
+
+  request(type: number, payload?: Uint8Array, timeoutMs = this.timings.requestTimeoutMs): Promise<Packet> {
+    const { promise, resolve, reject } = Promise.withResolvers<Packet>();
+    this.send(type, payload, timeoutMs, reject, (packet) => {
+      resolve(packet);
+      return true;
+    });
+    return promise;
+  }
+
+  private send(type: number, payload: Uint8Array | undefined, timeoutMs: number, reject: (error: Error) => void, receive: (packet: Packet) => boolean): number {
+    const id = this.nextId();
+    this.waiting.set(id, { type, receive, reject, timeoutMs, timer: this.startTimer(id, timeoutMs) });
+    this.port.write(encodePacket(type, id, payload)).catch((error: Error) => this.settle(id)?.reject(new ConnectionLostError(error.message)));
+    return id;
+  }
+
+  private startTimer(id: number, timeoutMs: number): ReturnType<typeof setTimeout> {
+    return setTimeout(() => this.settle(id)?.reject(new TimeoutError()), timeoutMs);
   }
 
   /** 1 to 255 in turn, so an ID comes back only long after a late reply could still arrive. 0 is for streams. */
@@ -171,7 +212,12 @@ export class PanelClient {
   private receiveReply(packet: Packet): void {
     const request = this.waiting.get(packet.requestId);
     if (!request) return; // A late reply to a request that timed out
-    if (packet.type === MessageType.error) this.settle(packet.requestId)!.reject(new PanelError(parseError(packet).code));
-    else if (packet.type === (request.type | REPLY)) this.settle(packet.requestId)!.resolve(packet);
+    if (packet.type === MessageType.error) {
+      this.settle(packet.requestId)!.reject(new PanelError(parseError(packet).code));
+    } else if (packet.type === (request.type | REPLY)) {
+      clearTimeout(request.timer);
+      if (request.receive(packet)) this.settle(packet.requestId);
+      else request.timer = this.startTimer(packet.requestId, request.timeoutMs);
+    }
   }
 }
