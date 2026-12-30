@@ -58,8 +58,6 @@ export async function addDbc(file: File, panelId: string): Promise<void> {
   await inTable("files", "readwrite", (table) => table.put(bytes, file.name));
   showFile({ name: file.name, dbc });
   chooseDbc(panelId, file.name);
-  // Otherwise the browser may delete the data when the disk is full.
-  void navigator.storage.persist();
 }
 
 export async function removeDbc(name: string): Promise<void> {

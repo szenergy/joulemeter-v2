@@ -471,6 +471,7 @@ The panel logs only while the **car supply is present**, or when a session was *
   - **Raw CSV / candump**: the undecoded frames, the same output as `tools/jmlog_decode.py`, so both are checked against `tests/expected_decode.txt`.
   - **Original `.jmlog`**, unchanged.
 - **Offline use and updates:** all files including the HTML are stored at the first visit, and the app shows when it is ready for offline use, and its version. A new version is installed only when the user agrees (`registerType: 'prompt'`), and never during a transfer.
+  The stored app does not expire. Browsers may delete stored data when the disk is nearly full, so the app asks for persistent storage at every start. The browser decides, and an installed app has the best chance.
   Do not copy the analyser's PWA settings: they do not store the HTML, and they reload open tabs on an update. Both apps can share one `github.io` origin, so the database and cache names start with `joulemeter-`.
 - **Working without a PCB:** the serial port is behind a small interface with two other implementations:
   - the **simulated panel**: the program in `tests/sim/`, which runs the real firmware code, connected to the app through a small WebSocket bridge (`bun run sim`). The whole app can be built and tried with it.
@@ -500,7 +501,7 @@ Firmware (the ticked code items are written and build, but are **not tested on h
 Web app (`webapp/`):
 - [x] **[P0]** Project setup: React, Vite, TypeScript, bun, PWA. Works offline after one visit (checked in a Chromium browser).
 - [x] **[P0]** Web worker for decoding and exports (`worker.ts`).
-- [ ] **[P1]** First deployment with `webapp/build.sh` (written, not run yet: the repository has no remote).
+- [x] **[P1]** First deployment with `webapp/build.sh`: https://szenergy.github.io/joulemeter-v2/ (GitHub Pages, `pages` branch).
 - [x] **[P0]** Simulated panel as a program: `tests/sim/sim_panel.c`, with stdin/stdout as the USB link, a disk image file, and a made-up CAN bus with the messages of the test DBC. `bun run sim` in `webapp/` connects it to the app over a WebSocket (`webapp/dev/`).
 - [x] **[P0]** Test data in `tests/fixtures/`: the sample log from `tests/make_sample_log.c`, and every USB message with its expected values from `tests/make_usb_packets.c`. `make` checks that the committed files are up to date, `make fixtures` writes them again.
 - [x] **[P0]** `logfmt.ts` and `usbproto.ts` with `bun test`: the sample log must match `tests/expected_decode.txt`, and the USB packets must match in both directions.

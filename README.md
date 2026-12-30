@@ -25,7 +25,9 @@ The PCB has a **micro-SD card slot**. The panel stores **every CAN message** see
 
 The board's **USB-C port** gives easy access to the recorded data and enables **real-time CAN monitoring**.
 
-The client is a **web app (PWA)**, so anyone on the team can use it without installing anything.
+The client is a **web app (PWA)**, so anyone on the team can use it without installing anything:
+**https://szenergy.github.io/joulemeter-v2/**
+
 The web app:
 
 - communicates with the Joulemeter over USB (Web Serial, desktop Chrome or Edge),
@@ -33,7 +35,8 @@ The web app:
 - shows live CAN traffic, decoded with the car's DBC file, and live joulemeter values,
 - exports logs as decoded CSV or xlsx, raw CSV / candump, or the original binary file,
 - sets the panel's RTC from the computer's clock,
-- works offline once it has been opened.
+- works offline once it has been opened, with no time limit. Wait for "Ready for offline use" at the bottom of the page on the first visit.
+  On computers used at the track, install it from the browser's address bar, so the browser is less likely to delete it when the disk is nearly full.
 
 ---
 
