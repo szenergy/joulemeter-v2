@@ -1,0 +1,1 @@
+{"name":"Joulemeter","short_name":"Joulemeter","description":"Logs, live data and settings of the SZEnergy joulemeter panel","start_url":"./","display":"standalone","background_color":"#11151a","theme_color":"#11151a","lang":"en","scope":"./","icons":[{"src":"icon.svg","sizes":"any","type":"image/svg+xml"}]}
