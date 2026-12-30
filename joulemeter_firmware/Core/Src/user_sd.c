@@ -35,6 +35,7 @@
 #define R1_CRC_ERROR		0x08U
 #define R1_NO_RESPONSE		0x80U		// This bit is 0 in every response
 #define TOKEN_START_BLOCK	0xFEU
+#define ERROR_TOKEN_MASK	0xF0U		// These bits are 0 in a data error token
 #define DATA_RESPONSE_MASK	0x1FU
 #define DATA_ACCEPTED		0x05U
 #define DATA_CRC_ERROR		0x0BU
@@ -61,6 +62,7 @@ typedef enum {
 typedef enum {
 	RECEIVE_OK,
 	RECEIVE_CRC_ERROR,
+	RECEIVE_BAD_SECTOR,
 	RECEIVE_FAILED,
 } Receive_Result;
 
@@ -164,6 +166,16 @@ static bool Wait_Byte(uint8_t wanted, uint32_t timeout_ms) {
 	return true;
 }
 
+// The token before a data block, or 0xFF after the timeout.
+static uint8_t Wait_Token() {
+	uint32_t start = HAL_GetTick();
+	uint8_t token;
+	while ((token = Exchange(0xFF)) == 0xFFU && HAL_GetTick() - start < READ_TIMEOUT_MS) {
+		if (wait_hook != NULL) wait_hook();
+	}
+	return token;
+}
+
 // CRC-7 with the polynomial x^7 + x^3 + 1, in the upper 7 bits as the card expects it.
 static uint8_t Command_Crc(const uint8_t *frame, uint8_t len) {
 	uint8_t crc = 0;
@@ -253,7 +265,9 @@ static uint8_t Send_Command(uint8_t cmd, uint32_t arg) {
 }
 
 static Receive_Result Receive_Data(uint8_t *buf, uint16_t len) {
-	if (!Wait_Byte(TOKEN_START_BLOCK, READ_TIMEOUT_MS)) return RECEIVE_FAILED;
+	uint8_t token = Wait_Token();
+	if ((token & ERROR_TOKEN_MASK) == 0U) return RECEIVE_BAD_SECTOR;
+	if (token != TOKEN_START_BLOCK) return RECEIVE_FAILED;
 	if (!Receive(buf, len)) return RECEIVE_FAILED;
 	uint16_t crc = (uint16_t)(Exchange(0xFF) << 8);
 	crc |= Exchange(0xFF);
@@ -297,6 +311,7 @@ static bool Init_Card() {
 
 	uint32_t start = HAL_GetTick();
 	do {
+		if (wait_hook != NULL) wait_hook();
 		r1 = Send_Command(ACMD41, version_2 ? ACMD41_HCS : 0U);
 	} while (r1 == R1_IDLE && HAL_GetTick() - start < INIT_TIMEOUT_MS);
 	if (r1 != R1_READY) return false;
@@ -354,6 +369,10 @@ bool User_SD_Read(uint8_t *buf, uint32_t sector, uint32_t count) {
 		for (uint8_t i = 0; i < CRC_ATTEMPTS && result == RECEIVE_CRC_ERROR; i++) {
 			if (Send_Command(CMD17, Address(sector)) != R1_READY) return Fail();
 			result = Receive_Data(buf, USER_SD_SECTOR_SIZE);
+		}
+		if (result == RECEIVE_BAD_SECTOR) {		// The card itself still works
+			Deselect();
+			return false;
 		}
 		if (result != RECEIVE_OK) return Fail();
 	}
@@ -485,7 +504,10 @@ User_SD_State User_SD_ReadMultiPoll() {
 				multi_phase = MULTI_DMA;
 				return USER_SD_BUSY;
 			}
-			if (token != 0xFFU) return Fail_State();		// Error token
+			if (token == 0xFFU) continue;
+			if ((token & ERROR_TOKEN_MASK) != 0U) return Fail_State();
+			End_Multi_Read();			// The sector is unreadable, but the card still works
+			return USER_SD_ERROR;
 		}
 		if (HAL_GetTick() - multi_token_since_ms >= READ_TIMEOUT_MS) return Fail_State();
 		return USER_SD_BUSY;

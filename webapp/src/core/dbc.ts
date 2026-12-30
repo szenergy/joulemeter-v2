@@ -42,6 +42,19 @@ export function dbcBytesToText(bytes: Uint8Array): string {
   }
 }
 
+/** A name that the panel accepts: plain ASCII, and short enough for its messages. */
+export function panelDbcName(name: string, maxLength: number): string {
+  const base = name
+    .replace(/\.dbc$/i, "")
+    .normalize("NFD")
+    .replace(/\p{Mn}/gu, "")
+    .replace(/[^\w .()+-]/g, "_")
+    .replace(/^[ .]+/, "")
+    .slice(0, maxLength - 4)
+    .trimEnd();
+  return `${base || "car"}.dbc`;
+}
+
 interface Token {
   text: string;
   isString: boolean;

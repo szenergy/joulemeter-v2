@@ -2,8 +2,8 @@
 
 import type { LogRecord } from "../core/logfmt.ts";
 import {
-  ErrorCode, HELLO_MAGIC, MessageType, PacketParser, REPLY, VERSION_MAJOR, bytePayload, encodePacket, listFilesPayload, parseCanBatch,
-  parseError, parseFileList, parseHello, parseLive, parseReadMessage, parseStatus, readFilePayload, setTimePayload, type FileEntry, type Hello, type Live, type Packet, type ReadMessage, type Status,
+  DBC_BLOCK_SIZE, ErrorCode, HELLO_MAGIC, MessageType, PacketParser, ProtocolError, REPLY, VERSION_MAJOR, bytePayload, dbcReadPayload, dbcWritePayload, dbcWriteStartPayload, encodePacket, listFilesPayload, parseCanBatch,
+  parseDbcInfo, parseError, parseFileList, parseHello, parseLive, parseReadMessage, parseStatus, readFilePayload, setMileagePayload, setNamePayload, setTimePayload, type FileEntry, type Hello, type Live, type Packet, type ReadMessage, type Status,
 } from "../core/usbproto.ts";
 import type { DateTime } from "../core/logfmt.ts";
 import type { PanelPort } from "./port.ts";
@@ -27,6 +27,8 @@ const ERROR_TEXT: Record<number, string> = {
   [ErrorCode.io]: "The panel could not read the SD card.",
   [ErrorCode.rtc]: "The panel could not set its clock.",
   [ErrorCode.fragmented]: "The file is not in one piece on the card. Use a card reader.",
+  [ErrorCode.noSpace]: "There is not enough room on the SD card.",
+  [ErrorCode.tooLarge]: "The file is too large.",
 };
 
 export class PanelError extends Error {
@@ -139,6 +141,43 @@ export class PanelClient {
   }
   async stopLogging(): Promise<void> {
     await this.request(MessageType.logStop);
+  }
+
+  /** The panel keeps the name, so everyone who connects to it sees it. */
+  async setName(name: string): Promise<void> {
+    await this.request(MessageType.setName, setNamePayload(name));
+  }
+  async setMileage(metres: number): Promise<void> {
+    await this.request(MessageType.setMileage, setMileagePayload(metres));
+  }
+
+  /** The DBC file on the panel's card, or null if there is none. */
+  async readDbc(): Promise<{ name: string; bytes: Uint8Array<ArrayBuffer> } | null> {
+    let info;
+    try {
+      info = parseDbcInfo(await this.request(MessageType.dbcInfo));
+    } catch (error) {
+      // Firmware from before this feature does not know the request.
+      if (error instanceof PanelError && (error.code === ErrorCode.notFound || error.code === ErrorCode.unknownType)) return null;
+      throw error;
+    }
+    const bytes = new Uint8Array(info.size);
+    for (let start = 0, block = 0; start < info.size; start += DBC_BLOCK_SIZE, block++) {
+      const { payload } = await this.request(MessageType.dbcRead, dbcReadPayload(block));
+      if (payload.length !== Math.min(DBC_BLOCK_SIZE, info.size - start)) throw new ProtocolError("A part of the DBC file has the wrong size");
+      bytes.set(payload, start);
+    }
+    return { name: info.name, bytes };
+  }
+
+  /** Replaces the DBC file on the panel's card. The panel uses it only after block 0, which comes last. */
+  async writeDbc(name: string, bytes: Uint8Array): Promise<void> {
+    await this.request(MessageType.dbcWriteStart, dbcWriteStartPayload({ name, size: bytes.length }));
+    const blocks = Math.ceil(bytes.length / DBC_BLOCK_SIZE);
+    for (let i = 1; i <= blocks; i++) {
+      const block = i % blocks;
+      await this.request(MessageType.dbcWrite, dbcWritePayload(block, bytes.subarray(block * DBC_BLOCK_SIZE, (block + 1) * DBC_BLOCK_SIZE)));
+    }
   }
 
   /**

@@ -18,6 +18,7 @@ void User_USB_Init();
 void User_USB_Poll();
 // True while the main loop has USB work to do, so it must not sleep.
 bool User_USB_IsBusy();
+bool User_USB_IsDownloading();
 
 // Copies for the live streams. They do nothing unless the web app asked for the stream.
 void User_USB_StreamCanFrame(const User_CAN_Frame *frame);

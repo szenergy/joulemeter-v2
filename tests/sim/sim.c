@@ -11,6 +11,8 @@
 #include "fatfs.h"
 #include "usbd_cdc_if.h"
 #include "user_logger.h"
+#include "user_mileage.h"
+#include "user_panelfile.h"
 #include "user_rtc.h"
 #include "user_sd.h"
 #include "user_time.h"
@@ -83,6 +85,8 @@ void HAL_NVIC_EnableIRQ(IRQn_Type irq) { (void)irq; }
 
 // ---- SD card (SDHC, SPI mode)
 
+static bool spi_mode;			// Off until CMD0, and after the card had no power
+static bool programming_error;
 static bool cs_low, card_idle, card_crc_on, app_cmd;
 static int acmd41_left;
 static uint8_t cmd[6];
@@ -102,6 +106,18 @@ static bool Hit(uint32_t *counter, uint32_t every) {
 }
 static void Out(uint8_t b) { out[out_len++] = b; }
 static void Out_Clear() { out_len = 0; out_pos = 0; }
+
+static void Card_Power_Off() {
+	spi_mode = card_crc_on = app_cmd = multi_read = programming_error = false;
+	write_state = W_NONE;
+	cmd_len = 0;
+	busy_bytes = 0;
+	Out_Clear();
+}
+
+static bool Is_Unreadable(uint32_t sector) {
+	return sim_faults.bad_sector != 0U && sector == sim_faults.bad_sector;
+}
 
 static void Out_Block(const uint8_t *data, uint32_t len) {
 	uint16_t crc = (uint16_t)Crc(data, len, 0x1021U, 0, 16);
@@ -126,6 +142,8 @@ static void Execute() {
 	bool acmd = app_cmd;
 	app_cmd = false;
 
+	if (c == 0U) spi_mode = true;
+	if (!spi_mode) return;
 	if (multi_read && c != 12U) { sim_card.bad_commands++; return; }
 	Out_Clear();
 	Out(0xFF);
@@ -143,6 +161,7 @@ static void Execute() {
 		Out(0x08U | idle);
 		return;
 	}
+	if (card_idle && c != 0U && c != 8U && c != 55U && c != 41U && c != 58U && c != 59U) { Out(0x05); return; }
 	switch (c) {
 	case 0: card_idle = true; card_crc_on = false; acmd41_left = 3; sim_card.inits++; Out(0x01); break;
 	case 8: Out(idle); Out(0); Out(0); Out(0x01); Out(0xAA); break;
@@ -154,7 +173,7 @@ static void Execute() {
 		break;
 	case 58: Out(idle); Out(0xC0); Out(0xFF); Out(0x80); Out(0x00); break;
 	case 59: card_crc_on = arg & 1U; Out(idle); break;
-	case 13: Out(0x00); Out(0x00); break;
+	case 13: Out(0x00); Out(programming_error ? 0x04 : 0x00); programming_error = false; break;
 	case 9: {
 		uint32_t c_size = disk_sectors / 1024U - 1U;
 		uint8_t csd[16] = { 0x40, 0x0E, 0x00, 0x32, 0x5B, 0x59, 0x00, (uint8_t)(c_size >> 16), (uint8_t)(c_size >> 8), (uint8_t)c_size, 0x7F, 0x80, 0x0A, 0x40, 0x00, 0x01 };
@@ -165,7 +184,8 @@ static void Execute() {
 	case 17:
 		if (arg >= disk_sectors) { Out(0x40); break; }
 		Out(0x00);
-		Out_Block(sim_disk + (uint64_t)arg * SECTOR, SECTOR);
+		if (!Is_Unreadable(arg)) Out_Block(sim_disk + (uint64_t)arg * SECTOR, SECTOR);
+		else if (!sim_faults.bad_sector_silent) { Out(0xFF); Out(0x04); }
 		break;
 	case 18: Out(0x00); multi_read = true; multi_sector = arg; break;
 	case 12:
@@ -194,7 +214,12 @@ static void Write_Done() {
 		Out(0xEB);
 		return;
 	}
-	memcpy(sim_disk + (uint64_t)wsector * SECTOR, wbuf, SECTOR);
+	programming_error = sim_faults.fail_writes > 0U || (sim_faults.bad_write_sector != 0U && wsector == sim_faults.bad_write_sector);
+	if (sim_faults.fail_writes > 0U) sim_faults.fail_writes--;
+	if (!programming_error || sim_faults.failed_writes_are_stored) {
+		memcpy(sim_disk + (uint64_t)wsector * SECTOR, wbuf, SECTOR);
+		if (Is_Unreadable(wsector)) sim_faults.bad_sector = 0;
+	}
 	sim_card.writes++;
 	Out(0xE5);
 	busy_bytes = 20U + Random() % 200U;
@@ -202,7 +227,8 @@ static void Write_Done() {
 
 static uint8_t Card_Exchange(uint8_t mosi) {
 	now_us++;
-	if (!sim_card_present || !cs_low) {
+	if (!sim_card_present) { Card_Power_Off(); return 0xFF; }
+	if (!cs_low) {
 		if (busy_bytes > 0U) busy_bytes--;
 		return 0xFF;
 	}
@@ -214,7 +240,8 @@ static uint8_t Card_Exchange(uint8_t mosi) {
 		miso = 0x00;
 	} else if (multi_read) {
 		Out_Clear();
-		Out_Block(sim_disk + (uint64_t)multi_sector++ * SECTOR, SECTOR);
+		if (Is_Unreadable(multi_sector)) Out(sim_faults.bad_sector_silent ? 0xFF : 0x04);
+		else Out_Block(sim_disk + (uint64_t)multi_sector++ * SECTOR, SECTOR);
 		miso = out[out_pos++];
 	}
 
@@ -295,10 +322,13 @@ void HAL_GPIO_WritePin(GPIO_TypeDef *port, uint16_t pin, GPIO_PinState level) {
 }
 GPIO_PinState HAL_GPIO_ReadPin(GPIO_TypeDef *port, uint16_t pin) {
 	(void)port;
+	if (!sim_card_present) Card_Power_Off();
 	return pin == SD_DETECT_Pin && sim_card_present ? GPIO_PIN_RESET : GPIO_PIN_SET;
 }
 
 // ---- RTC and CAN
+
+RTC_HandleTypeDef hrtc;
 
 static bool rtc_valid = true;
 static int64_t rtc_offset_us = 1798452000LL * 1000000;	// 2026-12-28 10:00 at time 0
@@ -436,6 +466,8 @@ void Sim_Run_Ms(uint32_t ms) {
 	while (now_us < end) {
 		User_Logger_Poll();
 		User_USB_Poll();
+		User_PanelFile_Poll();
+		User_Mileage_Poll();
 		if (now_us - last_tick_us >= 50000U) {
 			last_tick_us = now_us;
 			User_Logger_SetSupplyVoltage(sim_supply_volts);

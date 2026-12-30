@@ -83,7 +83,7 @@ DSTATUS USER_initialize (
 {
   /* USER CODE BEGIN INIT */
     if (!User_SD_IsPresent()) Stat = STA_NOINIT | STA_NODISK;
-    else Stat = User_SD_Init() ? 0 : STA_NOINIT;
+    else Stat = User_SD_IsReady() || User_SD_Init() ? 0 : STA_NOINIT;
     return Stat;
   /* USER CODE END INIT */
 }

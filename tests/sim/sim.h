@@ -12,6 +12,11 @@ typedef struct {
 	uint32_t flip_command_every;	// Damage one bit in every n-th command, read or written block. 0: never
 	uint32_t flip_read_every;
 	uint32_t flip_write_every;
+	uint32_t bad_sector;			// Reading it fails until it is written. 0: none
+	bool bad_sector_silent;			// The card sends nothing instead of an error token
+	uint32_t bad_write_sector;		// Writing it always fails. 0: none
+	uint32_t fail_writes;			// So many of the next writes are reported as failed
+	bool failed_writes_are_stored;
 } Sim_Faults;
 
 typedef struct {

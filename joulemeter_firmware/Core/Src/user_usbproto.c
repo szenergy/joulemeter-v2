@@ -6,8 +6,9 @@
 #include "user_usbproto.h"
 
 #define HELLO_SIZE			22U
-#define STATUS_SIZE			(LOGFMT_DATETIME_SIZE + 1U + 8U + 3U + NAME_FIELD + 4U + 8U + 8U + 4U + 1U)
+#define STATUS_SIZE			(LOGFMT_DATETIME_SIZE + 1U + 8U + 3U + NAME_FIELD + 4U + 8U + 8U + 4U + 1U + NAME_FIELD + 4U + 1U)
 #define NAME_FIELD			(USBPROTO_NAME_MAX + 1U)	// Fixed size, NUL padded
+#define DBC_INFO_SIZE		(NAME_FIELD + 4U)
 _Static_assert(USBPROTO_LIST_ENTRY_SIZE == NAME_FIELD + 4U + 2U + 2U + 1U + 4U + 2U, "List entry layout");
 #define BLOCK_USED_OFFSET	6U
 #define ENTRY_FLAG_BEING_WRITTEN	0x01U
@@ -183,6 +184,9 @@ uint16_t UsbProto_PutStatus(uint8_t *p, const UsbProto_Status *status) {
 	Put64(p + 12, status->card_total_bytes);
 	Put32(p + 20, status->can_esr);
 	p[24] = status->car_session_blocked;
+	Put_Name_Field(p + 25, status->panel_name);
+	Put32(p + 25U + NAME_FIELD, status->mileage_m);
+	p[29U + NAME_FIELD] = status->mileage_state;
 	return STATUS_SIZE;
 }
 
@@ -203,6 +207,9 @@ bool UsbProto_ParseStatus(const UsbProto_Packet *packet, UsbProto_Status *status
 	status->card_total_bytes = Get64(p + 12);
 	status->can_esr = Get32(p + 20);
 	status->car_session_blocked = p[24] != 0U;
+	Get_Name_Field(p + 25, status->panel_name);
+	status->mileage_m = Get32(p + 25U + NAME_FIELD);
+	status->mileage_state = p[29U + NAME_FIELD];
 	return true;
 }
 
@@ -318,6 +325,66 @@ bool UsbProto_ParseReadEnd(const UsbProto_Packet *packet, UsbProto_ReadEnd *end)
 	if (packet->type != (USBPROTO_READ_FILE | USBPROTO_REPLY) || UsbProto_IsReadData(packet) || packet->length < USBPROTO_READ_END_SIZE) return false;
 	end->result = packet->payload[0];
 	end->blocks_sent = Get32(packet->payload + 1);
+	return true;
+}
+
+uint16_t UsbProto_PutDbcInfo(uint8_t *p, const UsbProto_DbcInfo *info) {
+	Put_Name_Field(p, info->name);
+	Put32(p + NAME_FIELD, info->size);
+	return DBC_INFO_SIZE;
+}
+
+bool UsbProto_ParseDbcInfo(const UsbProto_Packet *packet, UsbProto_DbcInfo *info) {
+	if (packet->length < DBC_INFO_SIZE) return false;
+	Get_Name_Field(packet->payload, info->name);
+	info->size = Get32(packet->payload + NAME_FIELD);
+	return true;
+}
+
+uint16_t UsbProto_PutDbcReadRequest(uint8_t *p, uint32_t block_index) {
+	Put32(p, block_index);
+	return 4;
+}
+
+bool UsbProto_ParseDbcReadRequest(const UsbProto_Packet *packet, uint32_t *block_index) {
+	if (packet->length < 4U) return false;
+	*block_index = Get32(packet->payload);
+	return true;
+}
+
+uint16_t UsbProto_PutDbcBlock(uint8_t *p, const UsbProto_DbcBlock *block) {
+	Put32(p, block->index);
+	memcpy(p + 4, block->data, block->length);
+	return (uint16_t)(4U + block->length);
+}
+
+bool UsbProto_ParseDbcBlock(const UsbProto_Packet *packet, UsbProto_DbcBlock *block) {
+	if (packet->length < 4U) return false;
+	block->index = Get32(packet->payload);
+	block->length = (uint16_t)(packet->length - 4U);
+	block->data = packet->payload + 4;
+	return true;
+}
+
+uint16_t UsbProto_PutName(uint8_t *p, const char *name) {
+	Put_Name_Field(p, name);
+	return NAME_FIELD;
+}
+
+bool UsbProto_ParseName(const UsbProto_Packet *packet, char name[USBPROTO_NAME_MAX + 1U]) {
+	if (packet->length < NAME_FIELD) return false;
+	Get_Name_Field(packet->payload, name);
+	return true;
+}
+
+uint16_t UsbProto_PutMileage(uint8_t *p, uint32_t metres) {
+	Put32(p, metres);
+	return 4;
+}
+
+bool UsbProto_ParseMileage(const UsbProto_Packet *packet, uint32_t *metres) {
+	if (packet->length < 4U) return false;
+	*metres = Get32(packet->payload);
 	return true;
 }
 

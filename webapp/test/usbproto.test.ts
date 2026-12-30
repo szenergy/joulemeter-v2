@@ -22,6 +22,8 @@ test("the numbers are the same as in the firmware", () => {
     USBPROTO_REPLY: proto.REPLY,
     USBPROTO_NAME_MAX: proto.NAME_MAX,
     USBPROTO_MAX_PAYLOAD: proto.MAX_PAYLOAD,
+    USBPROTO_DBC_BLOCK_SIZE: proto.DBC_BLOCK_SIZE,
+    USBPROTO_DBC_MAX_SIZE: proto.DBC_MAX_SIZE,
     USBPROTO_STREAM_CAN: proto.StreamMask.can,
     USBPROTO_STREAM_LIVE: proto.StreamMask.live,
     USBPROTO_READ_IO_ERROR: proto.ReadResult.ioError,
@@ -33,6 +35,7 @@ test("the numbers are the same as in the firmware", () => {
   for (const [name, value] of Object.entries(proto.ErrorCode)) mine[`USBPROTO_ERR_${upper(name)}`] = value;
   for (const [name, value] of Object.entries(proto.CardState)) mine[`USBPROTO_CARD_${upper(name)}`] = value;
   for (const [name, value] of Object.entries(proto.LogState)) mine[`USBPROTO_LOG_${upper(name)}`] = value;
+  for (const [name, value] of Object.entries(proto.MileageState)) mine[`USBPROTO_MILEAGE_${upper(name)}`] = value;
   for (const [name, value] of Object.entries(proto.ReadResult)) mine[`USBPROTO_READ_${upper(name)}`] = value;
   for (const [name, value] of Object.entries(logfmt.RecordType)) mine[`LOGFMT_REC_${upper(name)}`] = value;
 
@@ -54,6 +57,12 @@ test("requests have exactly the bytes the firmware expects", () => {
     stream: (f) => proto.bytePayload(f.value),
     logStart: () => undefined,
     logStop: () => undefined,
+    dbcInfo: () => undefined,
+    dbcRead: (f) => proto.dbcReadPayload(f.block),
+    dbcWriteStart: (f) => proto.dbcWriteStartPayload(f as proto.DbcInfo),
+    setName: (f) => proto.setNamePayload(f.name),
+    setMileage: (f) => proto.setMileagePayload(f.metres),
+    dbcWrite: (f) => proto.dbcWritePayload(f.block, Uint8Array.from(f.data)),
   };
   const requests = fixtures.packets.filter((p) => p.type < proto.MessageType.canBatch);
   expect(requests.map((p) => p.name).sort()).toEqual(Object.keys(payloads).sort());
@@ -70,6 +79,7 @@ test("replies and stream messages are read correctly", () => {
     statusReply: proto.parseStatus,
     listReply: proto.parseFileList,
     error: proto.parseError,
+    dbcInfoReply: proto.parseDbcInfo,
     live: proto.parseLive,
     canBatch: proto.parseCanBatch,
     emptyReply: (p) => (expect(p.payload.length).toBe(0), {}),
@@ -95,7 +105,7 @@ test("replies and stream messages are read correctly", () => {
 });
 
 test("messages that are too short are refused", () => {
-  for (const [name, parse] of [["helloReply", proto.parseHello], ["statusReply", proto.parseStatus], ["listReply", proto.parseFileList], ["live", proto.parseLive], ["canBatch", proto.parseCanBatch]] as const) {
+  for (const [name, parse] of [["helloReply", proto.parseHello], ["statusReply", proto.parseStatus], ["listReply", proto.parseFileList], ["live", proto.parseLive], ["dbcInfoReply", proto.parseDbcInfo], ["canBatch", proto.parseCanBatch]] as const) {
     const packet = parsed(name);
     packet.payload = packet.payload.subarray(0, -1);
     expect(() => parse(packet)).toThrow(proto.ProtocolError);

@@ -12,12 +12,12 @@ const TESTS = `${import.meta.dir}/../../tests`;
 const dbc = parseDbc(dbcBytesToText(await Bun.file(`${TESTS}/samples/SZElectron_2027.dbc`).bytes()));
 
 async function openSession(...files: Blob[]): Promise<LogSession> {
-  const chunks = await Promise.all(files.map(async (file, i) => ({ name: `part${i}.bin`, file, info: await scanLogFile(file) })));
+  const chunks = await Promise.all(files.map(async (file, i) => ({ name: `part${i}.jmlog`, file, info: await scanLogFile(file) })));
   const sessions = groupLogFiles(chunks);
   expect(sessions.length).toBe(1);
   return sessions[0]!;
 }
-const car = await openSession(new Blob([await Bun.file(`${TESTS}/fixtures/car_log.bin`).arrayBuffer()]));
+const car = await openSession(new Blob([await Bun.file(`${TESTS}/fixtures/car_log.jmlog`).arrayBuffer()]));
 
 async function run(session: LogSession, options: TableOptions, maxSheetRows?: number) {
   let bytes = new Uint8Array();

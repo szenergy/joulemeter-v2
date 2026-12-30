@@ -9,7 +9,7 @@ export function missingChunks(indexes: number[]): number[] {
   return Array.from({ length: Math.max(-1, ...indexes) + 1 }, (_, i) => i).filter((i) => !present.has(i));
 }
 
-/** "2026-12-28 10:20:30" from log_20261228_102030.bin, null for log_notime_… */
+/** "2026-12-28 10:20:30" from log_20261228_102030.jmlog, null for log_notime_… */
 export function dateFromName(name: string): string | null {
   const match = /^log_(\d{4})(\d\d)(\d\d)_(\d\d)(\d\d)(\d\d)/.exec(name);
   return match ? `${match[1]}-${match[2]}-${match[3]} ${match[4]}:${match[5]}:${match[6]}` : null;

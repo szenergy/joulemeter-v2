@@ -1,9 +1,10 @@
 /test_logfmt
 /make_sample_log
-/sample.bin
+/sample.jmlog
 /decoded.txt
 /decoded_events.txt
 /test_usbproto
+/test_dbcsignal
 /test_panel
 /sim_panel
 /make_usb_packets

@@ -24,6 +24,7 @@ export function App() {
   const [page, setPage] = useState<keyof typeof PAGES>("status");
   const state = useStore(panel.store, (s) => s.state);
   const message = useStore(panel.store, (s) => s.message);
+  const panelName = useStore(panel.store, (s) => s.status?.panelName ?? "");
   const busy = useStore(transfer, (t) => t !== null);
   const {
     offlineReady: [offlineReady],
@@ -34,7 +35,9 @@ export function App() {
   return (
     <>
       <header>
-        <h1>Joulemeter</h1>
+        <h1>
+          Joulemeter {panelName && <span>{panelName}</span>}
+        </h1>
         <nav>
           {Object.entries(PAGES).map(([key, title]) => (
             <button key={key} aria-current={page === key ? "page" : undefined} onClick={() => setPage(key as keyof typeof PAGES)}>

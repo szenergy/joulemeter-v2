@@ -15,6 +15,8 @@ export const VERSION_MAJOR = 1;
 export const REPLY = 0x80;
 export const NAME_MAX = 31;
 const NAME_FIELD = NAME_MAX + 1;
+export const DBC_BLOCK_SIZE = 512;
+export const DBC_MAX_SIZE = 1024 * 1024;
 
 export const MessageType = {
   hello: 0x01,
@@ -27,6 +29,12 @@ export const MessageType = {
   stream: 0x08,
   logStart: 0x09,
   logStop: 0x0a,
+  dbcInfo: 0x0b,
+  dbcRead: 0x0c,
+  dbcWriteStart: 0x0d,
+  dbcWrite: 0x0e,
+  setName: 0x0f,
+  setMileage: 0x10,
   canBatch: 0x40,
   live: 0x41,
   error: 0x7f,
@@ -42,10 +50,13 @@ export const ErrorCode = {
   io: 7,
   rtc: 8,
   fragmented: 9,
+  noSpace: 10,
+  tooLarge: 11,
 } as const;
 
 export const CardState = { none: 0, error: 1, ready: 2 } as const;
 export const LogState = { idle: 0, car: 1, manual: 2 } as const;
+export const MileageState = { noDbc: 0, ready: 1, notMarked: 2, unsupported: 3, dbcUnusable: 4, noCard: 5 } as const;
 export const ReadResult = { complete: 0, cancelled: 1, ioError: 2, fileDeleted: 3 } as const;
 export const StreamMask = { can: 0x01, live: 0x02 } as const;
 
@@ -78,6 +89,10 @@ export interface Status {
   canEsr: number;
   /** The car supply is present, but LOG_STOP ended the session. */
   carSessionBlocked: boolean;
+  /** "" if not set. */
+  panelName: string;
+  mileageM: number;
+  mileageState: number;
 }
 export interface FileEntry {
   name: string;
@@ -88,6 +103,10 @@ export interface FileEntry {
   beingWritten: boolean;
   /** null if the first block could not be read. */
   session: { id: number; chunkIndex: number } | null;
+}
+export interface DbcInfo {
+  name: string;
+  size: number;
 }
 export interface Live {
   timeUs: number;
@@ -133,6 +152,39 @@ export function readFilePayload(name: string, firstBlock: number, blockCount: nu
   return payload;
 }
 
+export function dbcReadPayload(block: number): Uint8Array {
+  const payload = new Uint8Array(4);
+  viewOf(payload).setUint32(0, block, true);
+  return payload;
+}
+
+export function dbcWriteStartPayload({ name, size }: DbcInfo): Uint8Array {
+  const nameBytes = new TextEncoder().encode(name);
+  if (nameBytes.length === 0 || nameBytes.length > NAME_MAX) throw new ProtocolError(`Bad file name: "${name}"`);
+  const payload = new Uint8Array(NAME_FIELD + 4);
+  payload.set(nameBytes);
+  viewOf(payload).setUint32(NAME_FIELD, size, true);
+  return payload;
+}
+
+export function dbcWritePayload(block: number, data: Uint8Array): Uint8Array {
+  return concatBytes(dbcReadPayload(block), data);
+}
+
+export function setNamePayload(name: string): Uint8Array {
+  const nameBytes = new TextEncoder().encode(name);
+  if (nameBytes.length > NAME_MAX) throw new ProtocolError("The name is too long. It can have 31 characters, and accented letters count as two.");
+  const payload = new Uint8Array(NAME_FIELD);
+  payload.set(nameBytes);
+  return payload;
+}
+
+export function setMileagePayload(metres: number): Uint8Array {
+  const payload = new Uint8Array(4);
+  viewOf(payload).setUint32(0, metres, true);
+  return payload;
+}
+
 /** For CANCEL (the request ID) and STREAM (the mask). */
 export function bytePayload(value: number): Uint8Array {
   return Uint8Array.of(value);
@@ -162,7 +214,7 @@ export function parseHello(packet: Packet): Hello {
 }
 
 export function parseStatus(packet: Packet): Status {
-  const view = payloadView(packet, 80);
+  const view = payloadView(packet, 117);
   return {
     rtc: getDateTime(view, 0),
     rtcValid: view.getUint8(11) !== 0,
@@ -176,6 +228,9 @@ export function parseStatus(packet: Packet): Status {
     cardTotalBytes: getU64(view, 67),
     canEsr: view.getUint32(75, true),
     carSessionBlocked: view.getUint8(79) !== 0,
+    panelName: getName(packet.payload, 80),
+    mileageM: view.getUint32(112, true),
+    mileageState: view.getUint8(116),
   };
 }
 
@@ -210,6 +265,10 @@ export function parseReadMessage(packet: Packet): ReadMessage {
   const data = packet.payload.subarray(4);
   if (data.length % BLOCK_SIZE !== 0) throw new ProtocolError("A data packet does not hold whole blocks");
   return { kind: "data", firstBlock: view.getUint32(0, true), blockCount: data.length / BLOCK_SIZE, data };
+}
+
+export function parseDbcInfo(packet: Packet): DbcInfo {
+  return { name: getName(packet.payload, 0), size: payloadView(packet, NAME_FIELD + 4).getUint32(NAME_FIELD, true) };
 }
 
 export function parseError(packet: Packet): { code: number; requestType: number } {

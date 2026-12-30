@@ -9,6 +9,8 @@
 #include "user_can.h"
 #include "user_time.h"
 #include "user_logger.h"
+#include "user_mileage.h"
+#include "user_panelfile.h"
 #include "user_usb.h"
 
 #define ENERGY_CAN_ID 0x350U
@@ -54,6 +56,8 @@ void User_Init() {
 
 	User_INA229_Init();
 	User_CAN_Init();
+	User_PanelFile_Init();
+	User_Mileage_Init();
 	User_Logger_Init();
 	User_USB_Init();
 
@@ -67,6 +71,8 @@ void User_Init() {
 void User_Loop() {
 	User_Logger_Poll();
 	User_USB_Poll();
+	User_PanelFile_Poll();
+	User_Mileage_Poll();
 
 	if (tim_20hz_flag == SET) {
 		tim_20hz_flag = RESET;

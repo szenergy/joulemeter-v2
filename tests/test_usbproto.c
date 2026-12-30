@@ -126,8 +126,11 @@ static void Test_Hello_And_Status_Round_Trip() {
 		.car_supply = true,
 		.card_state = USBPROTO_CARD_READY,
 		.log_state = USBPROTO_LOG_MANUAL,
-		.file_name = "log_20261228_102030.bin",
+		.file_name = "log_20261228_102030.jmlog",
 		.file_blocks = 1234,
+		.panel_name = "a name with exactly 31 letters.",
+		.mileage_m = 4000000000U,
+		.mileage_state = USBPROTO_MILEAGE_READY,
 		.card_free_bytes = 30000000000ULL,
 		.card_total_bytes = 31000000000ULL,
 		.can_esr = 0x00050015U,
@@ -141,6 +144,7 @@ static void Test_Hello_And_Status_Round_Trip() {
 	CHECK(out.rtc_valid && out.time_us == status.time_us && out.car_supply);
 	CHECK(out.card_state == USBPROTO_CARD_READY && out.log_state == USBPROTO_LOG_MANUAL);
 	CHECK(strcmp(out.file_name, status.file_name) == 0 && out.file_blocks == 1234);
+	CHECK(strcmp(out.panel_name, status.panel_name) == 0 && out.mileage_m == 4000000000U && out.mileage_state == USBPROTO_MILEAGE_READY);
 	CHECK(out.card_free_bytes == status.card_free_bytes && out.card_total_bytes == status.card_total_bytes);
 	CHECK(out.can_esr == status.can_esr && out.car_session_blocked);
 }
@@ -149,7 +153,7 @@ static void Test_List_Round_Trip() {
 	uint8_t buf[CAPACITY];
 	UsbProto_FileEntry entries[USBPROTO_LIST_MAX_ENTRIES];
 	for (uint8_t i = 0; i < USBPROTO_LIST_MAX_ENTRIES; i++) {
-		snprintf(entries[i].name, sizeof entries[i].name, "log_notime_%06u.bin", i);
+		snprintf(entries[i].name, sizeof entries[i].name, "log_notime_%06u.jmlog", i);
 		entries[i].size = 512U * i;
 		entries[i].fat_date = (uint16_t)(0x5A00U + i);
 		entries[i].fat_time = (uint16_t)(0x1200U + i);
@@ -166,7 +170,7 @@ static void Test_List_Round_Trip() {
 	uint8_t count = 0;
 	CHECK(UsbProto_ParseList(&packet, out, &count));
 	CHECK(count == USBPROTO_LIST_MAX_ENTRIES);
-	CHECK(strcmp(out[11].name, "log_notime_000011.bin") == 0 && out[11].size == 512U * 11U);
+	CHECK(strcmp(out[11].name, "log_notime_000011.jmlog") == 0 && out[11].size == 512U * 11U);
 	CHECK(out[5].fat_date == 0x5A05U && out[5].fat_time == 0x1205U);
 	CHECK(out[3].being_written && !out[4].being_written && out[3].session_known && !out[4].session_known);
 	CHECK(out[11].session_id == 0xF000000BU && out[11].chunk_index == 511U);
@@ -182,9 +186,33 @@ static void Test_List_Round_Trip() {
 	CHECK(UsbProto_ParseListRequest(&packet, &start) && start == 300);
 }
 
+static void Test_Dbc_Messages() {
+	uint8_t buf[CAPACITY];
+	UsbProto_DbcInfo info = { "SZElectron_2027.dbc", 5538 }, info_out;
+	UsbProto_Packet packet = { USBPROTO_DBC_WRITE_START, 9, UsbProto_PutDbcInfo(buf, &info), buf };
+	CHECK(packet.length <= USBPROTO_MAX_REQUEST_PAYLOAD);
+	CHECK(UsbProto_ParseDbcInfo(&packet, &info_out) && strcmp(info_out.name, info.name) == 0 && info_out.size == 5538);
+	packet.length--;
+	CHECK(!UsbProto_ParseDbcInfo(&packet, &info_out));
+
+	uint32_t index = 0;
+	packet.length = UsbProto_PutDbcReadRequest(buf, 70000);
+	CHECK(UsbProto_ParseDbcReadRequest(&packet, &index) && index == 70000);
+
+	uint8_t data[USBPROTO_DBC_BLOCK_SIZE];
+	for (uint32_t i = 0; i < sizeof data; i++) data[i] = (uint8_t)(i * 3U);
+	UsbProto_DbcBlock block = { 5, sizeof data, data }, block_out;
+	packet.length = UsbProto_PutDbcBlock(buf, &block);
+	CHECK(packet.length == USBPROTO_MAX_REQUEST_PAYLOAD);
+	CHECK(UsbProto_ParseDbcBlock(&packet, &block_out) && block_out.index == 5 && block_out.length == sizeof data);
+	CHECK(memcmp(block_out.data, data, sizeof data) == 0);
+	packet.length = 3;
+	CHECK(!UsbProto_ParseDbcBlock(&packet, &block_out));
+}
+
 static void Test_Read_Messages() {
 	uint8_t buf[CAPACITY];
-	UsbProto_ReadRequest request = { "log_20261228_102030.bin", 17, 4096 };
+	UsbProto_ReadRequest request = { "log_20261228_102030.jmlog", 17, 4096 };
 	UsbProto_Packet packet = { USBPROTO_READ_FILE, 9, UsbProto_PutReadRequest(buf, &request), buf };
 	CHECK(packet.length <= USBPROTO_MAX_REQUEST_PAYLOAD);
 	UsbProto_ReadRequest out;
@@ -276,6 +304,7 @@ int main() {
 	Test_Bad_Length_Check_And_Oversize();
 	Test_Hello_And_Status_Round_Trip();
 	Test_List_Round_Trip();
+	Test_Dbc_Messages();
 	Test_Read_Messages();
 	Test_Small_Messages();
 	Test_Can_Batch_Round_Trip();

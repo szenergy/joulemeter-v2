@@ -4,7 +4,7 @@ import { LogFileError, RecordSorter, scanLogFile } from "../src/core/logfile.ts"
 import { exportRaw, formatSeconds, type RawFormat } from "../src/core/rawexport.ts";
 
 const TESTS = `${import.meta.dir}/../../tests`;
-const sampleBytes = new Uint8Array(await Bun.file(`${TESTS}/fixtures/sample_log.bin`).arrayBuffer());
+const sampleBytes = new Uint8Array(await Bun.file(`${TESTS}/fixtures/sample_log.jmlog`).arrayBuffer());
 const sample = new Blob([sampleBytes]);
 const expected = (await Bun.file(`${TESTS}/expected_decode.txt`).text()).split("\n");
 
@@ -20,7 +20,7 @@ test("the CRC is CRC-32/MPEG-2", () => {
 
 test("raw exports are the same as from tools/jmlog_decode.py", async () => {
   const csvStart = expected.findIndex((line) => line.startsWith("time_s,"));
-  const csvEnd = expected.findIndex((line) => line.startsWith("sample.bin:"));
+  const csvEnd = expected.findIndex((line) => line.startsWith("sample.jmlog:"));
   expect(csvStart).toBeGreaterThan(0);
   expect(await exportText("candump")).toEqual(expected.slice(0, csvStart));
   expect(await exportText("csv")).toEqual(expected.slice(csvStart, csvEnd));

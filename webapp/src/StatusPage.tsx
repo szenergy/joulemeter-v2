@@ -2,8 +2,8 @@ import { useEffect, useState, type ReactNode } from "react";
 import { formatDateUs } from "./core/clock.ts";
 import { dateTimeToUs } from "./core/logfmt.ts";
 import { recordingStart } from "./core/sessions.ts";
-import { CardState, LogState, type Status } from "./core/usbproto.ts";
-import { formatBytes, formatDuration } from "./format.ts";
+import { CardState, LogState, MileageState, type Status } from "./core/usbproto.ts";
+import { formatBytes, formatDuration, formatKm, parseKm } from "./format.ts";
 import { MAX_CLOCK_ERROR_S, autoClock, panel, setAutoClock, setPanelClock } from "./panel.ts";
 import { useStore } from "./store.ts";
 
@@ -53,7 +53,23 @@ function PanelSection({ status }: { status: Status }) {
     }
   };
 
+  const rename = () => {
+    const name = prompt("Name of this panel, shown to everyone who connects to it:", status.panelName)?.trim();
+    if (name !== undefined && name !== status.panelName) void run(async () => (await panel.whenReady()).setName(name));
+  };
+  const setMileage = () => {
+    const shown = (status.mileageM / 1000).toFixed(1);
+    const text = prompt("Mileage in km:", shown);
+    if (text === null || text === shown) return;
+    void run(async () => {
+      const metres = parseKm(text);
+      if (metres === null) throw new Error(`"${text}" is not a mileage in km.`);
+      await (await panel.whenReady()).setMileage(metres);
+    });
+  };
+
   const idle = status.logState === LogState.idle;
+  const hasPanelFile = status.mileageState !== MileageState.noCard;
   const card = { [CardState.none]: "No card", [CardState.error]: "Not readable", [CardState.ready]: "Ready" }[status.cardState] ?? "Unknown";
   return (
     <section>
@@ -64,6 +80,19 @@ function PanelSection({ status }: { status: Status }) {
         </p>
       )}
       <dl className="wide">
+        <Value label="Name">
+          {status.panelName || (hasPanelFile ? "Not set" : "Unknown")}
+          <button disabled={action.busy || !hasPanelFile} onClick={rename}>
+            {status.panelName ? "Rename" : "Set a name"}
+          </button>
+        </Value>
+        <Value label="Mileage">
+          {hasPanelFile ? formatKm(status.mileageM) : "Unknown"}
+          {status.mileageState !== MileageState.ready && <small>{mileageProblem(status.mileageState)}</small>}
+          <button disabled={action.busy || !hasPanelFile} onClick={setMileage}>
+            Set mileage
+          </button>
+        </Value>
         <Value label="Logging">
           <span className={recording ? "good" : ""}>{loggingText(status, recording)}</span>
           <button disabled={action.busy} onClick={() => run(async () => (await panel.whenReady())[idle ? "startLogging" : "stopLogging"]())}>
@@ -118,6 +147,14 @@ function RecordingStart({ fileName }: { fileName: string }) {
 function clockErrorText(seconds: number): string {
   if (Math.abs(seconds) <= MAX_CLOCK_ERROR_S) return "Same as this computer";
   return `${formatDuration(Math.abs(seconds))} ${seconds > 0 ? "ahead of" : "behind"} this computer`;
+}
+
+function mileageProblem(state: number): string {
+  if (state === MileageState.noCard) return "It is kept on the SD card, and the panel has no usable one";
+  if (state === MileageState.notMarked) return "Not counting: the DBC file on the panel does not mark a speed signal";
+  if (state === MileageState.unsupported) return "Not counting: the panel cannot use the speed signal marked in its DBC file";
+  if (state === MileageState.dbcUnusable) return "Not counting: the panel cannot use the DBC file on its SD card. Save it to the panel again";
+  return "Not counting: there is no complete DBC file on the panel";
 }
 
 function canText(esr: number): string {

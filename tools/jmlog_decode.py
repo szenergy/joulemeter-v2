@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Converts joulemeter SD logs (log_*.bin) to candump text or CSV.
+"""Converts joulemeter SD logs (log_*.jmlog) to candump text or CSV.
 
-    python3 jmlog_decode.py [--csv] log_20261216_143005.bin [more files ...]
+    python3 jmlog_decode.py [--csv] log_20261216_143005.jmlog [more files ...]
 
 Each file is decoded on its own. Damaged blocks are skipped and counted.
 The records are sorted by the time since power-up (frames taken from the panel's RX buffer can be
@@ -180,7 +180,7 @@ def decode_file(path, csv):
 def main():
     parser = argparse.ArgumentParser(description="Convert joulemeter SD logs to candump text or CSV.")
     parser.add_argument("--csv", action="store_true", help="write CSV instead of candump text")
-    parser.add_argument("files", nargs="+", help="log_*.bin files, decoded one after the other")
+    parser.add_argument("files", nargs="+", help="log_*.jmlog files, decoded one after the other")
     args = parser.parse_args()
 
     if args.csv:

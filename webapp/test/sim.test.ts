@@ -3,7 +3,7 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import { SimPanel } from "../dev/sim-panel.ts";
 import type { LogRecord } from "../src/core/logfmt.ts";
-import { CardState, LogState, StreamMask, type Live } from "../src/core/usbproto.ts";
+import { CardState, LogState, MileageState, StreamMask, type Live } from "../src/core/usbproto.ts";
 import { PanelClient } from "../src/link/client.ts";
 import { downloadFile, type PanelLink } from "../src/link/download.ts";
 import { scanLogFile } from "../src/core/logfile.ts";
@@ -68,7 +68,21 @@ test("connect, start logging, stream, set the clock, stop", async () => {
   await until(async () => (await client.getStatus()).fileName === "");
   expect(await client.getStatus()).toMatchObject({ logState: LogState.idle, carSessionBlocked: true });
   const files = await client.listFiles();
-  expect(files).toMatchObject([{ name: "log_notime_000001.bin", beingWritten: false, session: { chunkIndex: 0 } }]);
+  expect(files).toMatchObject([{ name: "log_notime_000001.jmlog", beingWritten: false, session: { chunkIndex: 0 } }]);
+  await client.close();
+}, 20_000);
+
+test("a DBC file on the panel is saved, read back and replaced", async () => {
+  const client = new PanelClient(port);
+  await client.connect();
+  expect(await client.readDbc()).toBeNull();
+  const bytes = await Bun.file(`${import.meta.dir}/../../tests/samples/SZElectron_2027.dbc`).bytes();
+  await client.writeDbc("SZElectron_2027.dbc", bytes);
+  expect(await client.readDbc()).toEqual({ name: "SZElectron_2027.dbc", bytes });
+  const other = Uint8Array.from({ length: 1024 }, (_, i) => 65 + (i % 26));
+  await client.writeDbc("other car.dbc", other);
+  expect(await client.readDbc()).toEqual({ name: "other car.dbc", bytes: other });
+  expect((await client.listFiles()).some(({ name }) => name.endsWith(".dbc"))).toBe(false);
   await client.close();
 }, 20_000);
 
@@ -105,5 +119,20 @@ test("download the file being written, and again after the session ended", async
   expect(after.file.beingWritten).toBe(false);
   expect(after.info.sessionId).toBe(during.info.sessionId);
   expect(after.info.blocks).toBeGreaterThanOrEqual(during.info.blocks);
+  await client.close();
+}, 20_000);
+
+test("the panel keeps its name, and counts the mileage with its DBC file", async () => {
+  const client = new PanelClient(port);
+  await client.connect();
+  await until(async () => (await client.getStatus()).cardState === CardState.ready);
+  expect(await client.getStatus()).toMatchObject({ panelName: "", mileageM: 0, mileageState: MileageState.notMarked });
+  await client.setName("Elektron, 1. autó");
+  await client.writeDbc("car.dbc", await Bun.file(`${import.meta.dir}/../../tests/samples/SZElectron_2027.dbc`).bytes());
+  await client.setMileage(1_234_000);
+  panel.send("V", "48");
+  await until(async () => (await client.getStatus()).mileageM >= 1_234_005);
+  expect(await client.getStatus()).toMatchObject({ panelName: "Elektron, 1. autó", mileageState: MileageState.ready });
+  await expect(client.setName("ő".repeat(16))).rejects.toThrow("too long");
   await client.close();
 }, 20_000);

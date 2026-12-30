@@ -110,7 +110,7 @@ function OpenFiles() {
           Open log files
           <input
             type="file"
-            accept=".bin"
+            accept=".jmlog"
             multiple
             disabled={busy}
             onChange={(event) => {
@@ -122,7 +122,7 @@ function OpenFiles() {
         </label>
       </div>
       {sessions.length === 0 ? (
-        <p className="empty">Downloaded logs appear here, ready to export. You can also open .bin files from a card reader.</p>
+        <p className="empty">Downloaded logs appear here, ready to export. You can also open .jmlog files from a card reader.</p>
       ) : (
         <ul className="sessions">
           {sessions.map((session) => (

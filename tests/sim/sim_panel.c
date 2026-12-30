@@ -20,6 +20,8 @@
 #include "fatfs.h"
 #include "user_logfmt.h"
 #include "user_logger.h"
+#include "user_mileage.h"
+#include "user_panelfile.h"
 #include "user_usb.h"
 
 #define NEW_DISK_SECTORS (512U * 2048U)		// 512 MB
@@ -152,6 +154,8 @@ int main(int argc, char **argv) {
 	Sim_Set_Rtc(rtc ? timegm(&local) - 3 : 946684800, rtc);		// 3 s late, or the RTC's default of 2000-01-01
 
 	sim_tick = Send_Car_Frames;
+	User_PanelFile_Init();
+	User_Mileage_Init();
 	User_Logger_Init();
 	User_USB_Init();
 	Sim_Usb_Plug();

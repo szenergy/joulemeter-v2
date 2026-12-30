@@ -10,19 +10,19 @@ const entry = (name: string, id: number | null, chunkIndex = 0, beingWritten = f
 
 test("panel files are grouped by session, newest first", () => {
   const sessions = groupPanelFiles([
-    entry("log_20261228_120000.bin", 7, 2),
-    entry("log_20261227_080000.bin", 5),
-    entry("log_notime_000003.bin", 7, 0),
-    entry("log_notime_000009.bin", 9, 0),
-    entry("log_notime_000010.bin", null),
-    entry("log_20261226_080000.bin", 4, 0, true),
+    entry("log_20261228_120000.jmlog", 7, 2),
+    entry("log_20261227_080000.jmlog", 5),
+    entry("log_notime_000003.jmlog", 7, 0),
+    entry("log_notime_000009.jmlog", 9, 0),
+    entry("log_notime_000010.jmlog", null),
+    entry("log_20261226_080000.jmlog", 4, 0, true),
   ]);
   expect(sessions.map((s) => s.files.map((f) => f.name))).toEqual([
-    ["log_20261226_080000.bin"],
-    ["log_notime_000003.bin", "log_20261228_120000.bin"],
-    ["log_20261227_080000.bin"],
-    ["log_notime_000010.bin"],
-    ["log_notime_000009.bin"],
+    ["log_20261226_080000.jmlog"],
+    ["log_notime_000003.jmlog", "log_20261228_120000.jmlog"],
+    ["log_20261227_080000.jmlog"],
+    ["log_notime_000010.jmlog"],
+    ["log_notime_000009.jmlog"],
   ]);
   expect(sessions[1]).toMatchObject({ date: "2026-12-28 12:00:00", missing: [1], size: 2000 });
 });
@@ -53,15 +53,15 @@ test("the clock error does not depend on the time zone", () => {
 
 test("a recording starts with its first file, not with the current one", () => {
   const files = [
-    entry("log_20261228_120000.bin", 7, 0),
-    entry("log_20261228_133000.bin", 7, 1),
-    entry("log_20261228_150000.bin", 7, 2),
-    entry("log_notime_000001.bin", 8, 0),
-    entry("log_20261229_100000.bin", 8, 1),
-    entry("log_20261229_200000.bin", 9, 4),
-    entry("log_20261230_080000.bin", null),
+    entry("log_20261228_120000.jmlog", 7, 0),
+    entry("log_20261228_133000.jmlog", 7, 1),
+    entry("log_20261228_150000.jmlog", 7, 2),
+    entry("log_notime_000001.jmlog", 8, 0),
+    entry("log_20261229_100000.jmlog", 8, 1),
+    entry("log_20261229_200000.jmlog", 9, 4),
+    entry("log_20261230_080000.jmlog", null),
   ];
-  expect(recordingStart(files, "log_20261228_150000.bin")).toBe("2026-12-28 12:00:00");
-  expect(recordingStart(files, "log_20261228_120000.bin")).toBe("2026-12-28 12:00:00");
-  for (const unknown of ["log_20261229_100000.bin", "log_20261229_200000.bin", "log_20261230_080000.bin", "gone.bin"]) expect(recordingStart(files, unknown)).toBeNull();
+  expect(recordingStart(files, "log_20261228_150000.jmlog")).toBe("2026-12-28 12:00:00");
+  expect(recordingStart(files, "log_20261228_120000.jmlog")).toBe("2026-12-28 12:00:00");
+  for (const unknown of ["log_20261229_100000.jmlog", "log_20261229_200000.jmlog", "log_20261230_080000.jmlog", "gone.jmlog"]) expect(recordingStart(files, unknown)).toBeNull();
 });

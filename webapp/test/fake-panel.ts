@@ -21,7 +21,7 @@ export function makeLogFile(blocks: number, sessionId = 0xabcd): Uint8Array {
 
 export class FakePanel implements PanelPort {
   file = makeLogFile(100);
-  fileName = "log_20261229_100000.bin";
+  fileName = "log_20261229_100000.jmlog";
   panelId = 1;
   versionMajor = 1;
   fileBlocks = 0;
@@ -98,7 +98,7 @@ export class FakePanel implements PanelPort {
         return reply(data);
       }
       case MessageType.getStatus: {
-        const data = new Uint8Array(80);
+        const data = new Uint8Array(117);
         const view = viewOf(data);
         data[22] = 1;
         data.set(new TextEncoder().encode(this.fileName), 23);

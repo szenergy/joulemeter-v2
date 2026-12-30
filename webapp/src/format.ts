@@ -12,3 +12,15 @@ export function formatDuration(seconds: number): string {
   if (minutes < 60) return `${minutes} min ${s % 60} s`;
   return `${Math.floor(minutes / 60)} h ${minutes % 60} min`;
 }
+
+export function formatKm(metres: number): string {
+  return `${(metres / 1000).toFixed(1)} km`;
+}
+
+/** In metres, or null. The panel stores 32 bits. */
+export function parseKm(text: string): number | null {
+  const match = /^\s*(\d+(?:[.,]\d*)?)\s*(?:km)?\s*$/i.exec(text);
+  if (!match) return null;
+  const metres = Math.round(Number(match[1]!.replace(",", ".")) * 1000);
+  return metres <= 0xffff_ffff ? metres : null;
+}

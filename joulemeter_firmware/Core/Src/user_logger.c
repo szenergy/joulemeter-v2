@@ -13,6 +13,8 @@
 
 #include <string.h>
 #include "user_logger.h"
+#include "user_mileage.h"
+#include "user_panelfile.h"
 #include "user_logfmt.h"
 #include "user_sd.h"
 #include "user_can.h"
@@ -31,6 +33,7 @@
 #define ERROR_CHECK_US		50000U
 #define FREE_CHUNKS_WANTED	2U
 #define MAX_EXPAND_DELETES	8U
+#define MAX_UNREADABLE		8U
 
 // The car's system voltage is 45-51 V.
 #define SUPPLY_ON_V			30.0F
@@ -42,7 +45,7 @@
 #define NAME_PREFIX			"log_"
 #define NOTIME_PREFIX		"log_notime_"
 #define NOTIME_DIGITS		6U
-#define NAME_EXTENSION		".bin"
+#define NAME_EXTENSION		".jmlog"
 #define MAX_NAME_SUFFIX		99U
 #define NAME_LEN			32U
 
@@ -191,6 +194,7 @@ static void Drain_Can_Rx() {
 	User_CAN_Frame frame;
 	while (User_CAN_Pop(&frame)) {
 		User_USB_StreamCanFrame(&frame);
+		User_Mileage_OnCanFrame(&frame);
 		Log_Record(Add_Can_Frame, frame.timestamp_us, &frame);
 	}
 }
@@ -300,24 +304,41 @@ static void Make_Room() {
 	while (!Has_Room() && Delete_Oldest_Log()) {}
 }
 
-static bool Is_Valid_Block(uint32_t start_sector, uint32_t index, uint32_t sid) {
-	return User_SD_Read(session_block, start_sector + index, 1)
-		&& LogFmt_BlockIsValid(session_block, sid, index, Hardware_Crc);
+typedef enum {
+	BLOCK_VALID,
+	BLOCK_INVALID,
+	BLOCK_UNKNOWN,
+} Block_Check;
+
+// An unreadable block can be the last one before a power cut, or a damaged one between valid
+// blocks. The blocks after it tell which.
+static Block_Check Check_Block(uint32_t start_sector, uint32_t index, uint32_t total, uint32_t sid) {
+	for (uint32_t i = index; i < total; i++) {
+		if (i - index >= MAX_UNREADABLE) return BLOCK_UNKNOWN;
+		if (User_SD_Read(session_block, start_sector + i, 1)) {
+			return LogFmt_BlockIsValid(session_block, sid, i, Hardware_Crc) ? BLOCK_VALID : BLOCK_INVALID;
+		}
+		if (!User_SD_IsReady()) return BLOCK_UNKNOWN;
+	}
+	return BLOCK_INVALID;
 }
 
 // Raw sector reads, because the log files are contiguous (f_expand), and because after a power cut
 // during an earlier trim the directory size can be larger than the cluster chain, which FatFs reads reject.
 // The valid blocks are always a prefix of the file, so the end is found by binary search.
+// If it cannot be found, total is returned, which leaves the file alone.
 static uint32_t Valid_Block_Count(uint32_t start_sector, uint32_t total) {
-	if (!User_SD_Read(session_block, start_sector, 1)) return total;	// Unreadable: leave the file alone
+	if (!User_SD_Read(session_block, start_sector, 1)) return total;
 	uint32_t sid = LogFmt_BlockSessionId(session_block);
 	if (!LogFmt_BlockIsValid(session_block, sid, 0, Hardware_Crc)) return 0;
-	if (Is_Valid_Block(start_sector, total - 1U, sid)) return total;
+	if (Check_Block(start_sector, total - 1U, total, sid) == BLOCK_VALID) return total;
 
 	uint32_t lo = 1, hi = total - 1U;	// The first invalid block is in [lo, hi]
 	while (lo < hi) {
 		uint32_t mid = lo + (hi - lo) / 2U;
-		if (Is_Valid_Block(start_sector, mid, sid)) lo = mid + 1U;
+		Block_Check result = Check_Block(start_sector, mid, total, sid);
+		if (result == BLOCK_UNKNOWN) return total;
+		if (result == BLOCK_VALID) lo = mid + 1U;
 		else hi = mid;
 	}
 	return lo;
@@ -328,11 +349,6 @@ static void Trim_Log(const char *name) {
 
 	uint32_t start_sector = USERFatFS.database + (USERFile.obj.sclust - 2U) * USERFatFS.csize;
 	uint32_t valid = Valid_Block_Count(start_sector, CHUNK_BLOCKS);
-	// A read error would look like an invalid block and cut off valid data.
-	if (!User_SD_IsReady()) {
-		f_close(&USERFile);
-		return;
-	}
 	if (valid > 0U && valid < CHUNK_BLOCKS && f_lseek(&USERFile, (FSIZE_t)valid * LOGFMT_BLOCK_SIZE) == FR_OK) {
 		f_truncate(&USERFile);
 	}
@@ -369,7 +385,7 @@ static bool Make_File_Name(char *name, bool rtc_valid, const User_RTC_DateTime *
 	p = Put_Decimal(p, dt->minute, 2);
 	char *suffix = Put_Decimal(p, dt->second, 2);
 
-	// Two power-ups in the same second get log_..._2.bin, log_..._3.bin and so on.
+	// Two power-ups in the same second get log_..._2.jmlog, log_..._3.jmlog and so on.
 	for (uint32_t n = 1; n <= MAX_NAME_SUFFIX; n++) {
 		p = suffix;
 		if (n > 1U) {
@@ -397,9 +413,11 @@ static void To_LogFmt_DateTime(const User_RTC_DateTime *in, LogFmt_DateTime *out
 	out->subsec_den = in->subsec_den;
 }
 
-// Blocking. Forcing the mount re-initialises the card, also after it was swapped.
+// Blocking. The card must be initialised here, also after an error or a swap: ST's disk_initialize()
+// calls the driver only the first time.
 static bool Mount() {
 	mounted = false;
+	if (!User_SD_Init()) return false;
 	if (f_mount(&USERFatFS, USERPath, 1) != FR_OK) return false;
 
 	// Trimming needs a moment when no log file is being written.
@@ -492,6 +510,7 @@ static void Discard_Pool() {
 }
 
 static Write_Result Write_Closed_Blocks() {
+	if (!User_SD_IsReady()) return WRITE_FAILED;	// Also after another user of the card had an error
 	if (write_in_flight) {
 		User_SD_State result = User_SD_WritePoll();
 		if (result == USER_SD_BUSY) return WRITE_OK;
@@ -503,7 +522,7 @@ static Write_Result Write_Closed_Blocks() {
 	}
 
 	if (file_next_block >= CHUNK_BLOCKS) return WRITE_FILE_FULL;
-	if (pool_tail == pool_head) return WRITE_OK;
+	if (pool_tail == pool_head || User_PanelFile_IsWriting()) return WRITE_OK;
 
 	uint8_t *block = pool[pool_tail % POOL_BLOCKS];
 	LogFmt_BlockSeal(block, file_next_block, Hardware_Crc);

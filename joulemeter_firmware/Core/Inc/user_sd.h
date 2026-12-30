@@ -5,7 +5,7 @@
  *  single-block write for the logger, and a non-blocking multi-block read for USB
  *  downloads. Sector data goes by DMA. Transfers with a CRC error are repeated (not in a
  *  multi-block read, where the reader must check the data). After any other error the card counts as not ready
- *  until User_SD_Init succeeds again.
+ *  until User_SD_Init succeeds again, except when the card reports a single sector as unreadable.
  */
 
 #ifndef INC_USER_SD_H_
@@ -27,6 +27,7 @@ bool User_SD_Init();
 bool User_SD_IsReady();
 uint32_t User_SD_SectorCount();
 
+// After a failed read, User_SD_IsReady tells if only the sector was unreadable.
 bool User_SD_Read(uint8_t *buf, uint32_t sector, uint32_t count);
 bool User_SD_Write(const uint8_t *buf, uint32_t sector, uint32_t count);
 bool User_SD_WaitReady();

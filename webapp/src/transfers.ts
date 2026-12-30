@@ -80,7 +80,7 @@ export async function downloadSession(session: PanelSession): Promise<void> {
   let targetFor: (file: FileEntry) => Promise<FileSystemFileHandle>;
   try {
     if (files.length === 1) {
-      const target = await window.showSaveFilePicker({ suggestedName: files[0]!.name, types: [{ description: "Joulemeter log", accept: { "application/octet-stream": [".bin"] } }] });
+      const target = await window.showSaveFilePicker({ suggestedName: files[0]!.name, types: [{ description: "Joulemeter log", accept: { "application/octet-stream": [".jmlog"] } }] });
       targetFor = async () => target;
     } else {
       const folder = await window.showDirectoryPicker({ id: "joulemeter-logs", mode: "readwrite" });
@@ -156,7 +156,7 @@ export async function exportSession(session: LogSession, format: ExportFormat, r
   let target: FileSystemFileHandle;
   try {
     target = await window.showSaveFilePicker({
-      suggestedName: session.chunks[0]!.name.replace(/\.bin$/i, "") + suffix + extension,
+      suggestedName: session.chunks[0]!.name.replace(/\.jmlog$/i, "") + suffix + extension,
       types: [{ description, accept: { [mime]: [extension] } }],
     });
   } catch (error) {

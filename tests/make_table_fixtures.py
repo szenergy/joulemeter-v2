@@ -1,7 +1,7 @@
 # /// script
 # dependencies = ["cantools==46.0.0"]
 # ///
-"""Writes tests/fixtures/car_{fixed,frames}.csv: the decoded exports of car_log.bin, for the web app's tests.
+"""Writes tests/fixtures/car_{fixed,frames}.csv: the decoded exports of car_log.jmlog, for the web app's tests.
 
 A second implementation on purpose, with cantools and tools/jmlog_decode.py:
 uv run tests/make_table_fixtures.py
@@ -30,7 +30,7 @@ def number(value):
 def main():
     database = cantools.database.load_file(TESTS / "samples/SZElectron_2027.dbc", encoding="cp1252", strict=False)
     raw = subprocess.run(
-        [sys.executable, TESTS.parent / "tools/jmlog_decode.py", "--csv", FIXTURES / "car_log.bin"], capture_output=True, text=True, check=True
+        [sys.executable, TESTS.parent / "tools/jmlog_decode.py", "--csv", FIXTURES / "car_log.jmlog"], capture_output=True, text=True, check=True
     ).stdout
     records = [(Decimal(row["time_s"]), row) for row in csv.DictReader(io.StringIO(raw))]
     start = records[0][0]

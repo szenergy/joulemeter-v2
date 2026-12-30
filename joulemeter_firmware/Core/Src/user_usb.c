@@ -14,6 +14,10 @@
 #include "user_usb.h"
 #include "user_usbproto.h"
 #include "user_logger.h"
+#include "user_dbc.h"
+#include "user_mileage.h"
+#include "user_panelfile.h"
+#include "user_files.h"
 #include "user_rtc.h"
 #include "user_sd.h"
 #include "user_time.h"
@@ -38,6 +42,7 @@ _Static_assert((RX_RING_SIZE & (RX_RING_SIZE - 1U)) == 0U, "The ring indexes wra
 // because they are also added while a request waits for the card (the SD wait hook).
 #define REPLY_RESERVE		(USBPROTO_HEADER_SIZE + USBPROTO_LIST_MAX_PAYLOAD)
 #define CAN_BATCH_MAX		(USBPROTO_HEADER_SIZE + LOGFMT_BLOCK_SIZE)
+_Static_assert(REPLY_RESERVE >= USBPROTO_HEADER_SIZE + USBPROTO_DBC_BLOCK_SIZE, "A DBC block must fit");
 _Static_assert(SMALL_BUF_SIZE >= REPLY_RESERVE + CAN_BATCH_MAX, "A CAN batch and the largest reply must fit");
 
 typedef enum {
@@ -251,8 +256,8 @@ static void Reader_Step() {
 		Reader_Finish(USBPROTO_READ_IO_ERROR);
 		return;
 	}
-	// The logger goes first. A sector being received is lost and read again.
-	if (User_Logger_IsBusy()) {
+	// The logger and the panel file go first. A sector being received is lost and read again.
+	if (User_Logger_IsBusy() || User_PanelFile_IsWriting()) {
 		User_SD_ReadMultiStop();
 		reader.sector_pending = false;
 		return;
@@ -336,6 +341,7 @@ static void Tx_Step() {
 static void Reset_Connection() {
 	UsbProto_ParserReset(&parser);
 	Reader_Abort();
+	User_DBC_Reset();
 	Set_Streams(0);
 	sync_waiting = false;
 	for (uint8_t i = 0; i < 2U; i++) {
@@ -375,6 +381,17 @@ static void Handle_Hello(const UsbProto_Packet *request) {
 	Reply(request, UsbProto_PutHello(Small_Payload(), &hello));
 }
 
+static uint8_t Mileage_State() {
+	if (!User_PanelFile_IsLoaded()) return USBPROTO_MILEAGE_NO_CARD;
+	switch (User_Mileage_GetState()) {
+	case USER_MILEAGE_READY:		return USBPROTO_MILEAGE_READY;
+	case USER_MILEAGE_NOT_MARKED:	return USBPROTO_MILEAGE_NOT_MARKED;
+	case USER_MILEAGE_UNSUPPORTED:	return USBPROTO_MILEAGE_UNSUPPORTED;
+	case USER_MILEAGE_DBC_UNUSABLE:	return USBPROTO_MILEAGE_DBC_UNUSABLE;
+	default:						return USBPROTO_MILEAGE_NO_DBC;
+	}
+}
+
 static void Handle_Status(const UsbProto_Packet *request) {
 	UsbProto_Status status = { 0 };
 	User_RTC_DateTime dt;
@@ -395,6 +412,9 @@ static void Handle_Status(const UsbProto_Packet *request) {
 	status.card_total_bytes = logger.total_bytes;
 	status.can_esr = hcan1.Instance->ESR;
 	status.car_session_blocked = logger.car_session_blocked;
+	strncpy(status.panel_name, User_PanelFile_GetName(), USBPROTO_NAME_MAX);
+	status.mileage_m = (uint32_t)(User_PanelFile_GetMileage() / 1000000U);
+	status.mileage_state = Mileage_State();
 	Reply(request, UsbProto_PutStatus(Small_Payload(), &status));
 }
 
@@ -437,10 +457,6 @@ static void Handle_Set_Time(const UsbProto_Packet *request) {
 	Reply(request, 0);
 }
 
-static uint32_t Cluster_To_Sector(uint32_t cluster) {
-	return USERFatFS.database + (cluster - 2U) * USERFatFS.csize;
-}
-
 // The start cluster from the directory entry that f_readdir just returned, or 0 if it is not certain.
 // FatFs does not give it, and f_open searches the whole directory again for every file.
 static uint32_t Start_Cluster_From_Entry(const DIR *before, const DIR *after, const FILINFO *info) {
@@ -455,7 +471,7 @@ static uint32_t Start_Cluster_From_Entry(const DIR *before, const DIR *after, co
 	if (cluster < 2U) return 0;
 
 	static uint8_t sector_buf[USER_SD_SECTOR_SIZE];
-	uint32_t sector = Cluster_To_Sector(cluster) + offset % cluster_bytes / USER_SD_SECTOR_SIZE;
+	uint32_t sector = User_File_ClusterToSector(cluster) + offset % cluster_bytes / USER_SD_SECTOR_SIZE;
 	const uint8_t *data = fs->win;
 	if (fs->winsect != sector) {
 		if (!User_SD_Read(sector_buf, sector, 1)) return 0;
@@ -510,7 +526,7 @@ static void Handle_List(const UsbProto_Packet *request) {
 		if (e->being_written) e->size = written * USER_SD_SECTOR_SIZE;
 
 		uint32_t cluster = Start_Cluster(&before, &dir, &info);
-		e->session_known = cluster >= 2U && User_Logger_ReadSession(Cluster_To_Sector(cluster), &e->session_id, &e->chunk_index);
+		e->session_known = cluster >= 2U && User_Logger_ReadSession(User_File_ClusterToSector(cluster), &e->session_id, &e->chunk_index);
 		if (!e->session_known) {
 			e->session_id = 0;
 			e->chunk_index = 0;
@@ -520,40 +536,16 @@ static void Handle_List(const UsbProto_Packet *request) {
 	Reply(request, UsbProto_PutList(Small_Payload(), entries, count));
 }
 
-// The download reads raw sectors, so the file must be one contiguous run, as the logger
-// creates it. The fast-seek link map shows that: it has room for one fragment only.
 static uint8_t Find_File(const char *name, uint32_t *start_sector, uint32_t *blocks) {
-	FRESULT res = f_open(&read_file, name, FA_READ);
-	if (res == FR_NO_FILE) return USBPROTO_ERR_NOT_FOUND;
-	if (res != FR_OK) return USBPROTO_ERR_IO;
-
-	uint8_t error = 0;
-	uint32_t total = (uint32_t)(f_size(&read_file) / USER_SD_SECTOR_SIZE);
-	*start_sector = 0;
-	if (read_file.obj.sclust == 0U) {
-		total = 0;
-	} else {
-		DWORD map[4] = { 4 };
-		read_file.cltbl = map;
-		res = f_lseek(&read_file, CREATE_LINKMAP);
-		read_file.cltbl = NULL;
-		if (res == FR_NOT_ENOUGH_CORE) {
-			error = USBPROTO_ERR_FRAGMENTED;
-		} else if (res != FR_OK) {
-			error = USBPROTO_ERR_IO;
-		} else {
-			// After an interrupted trim, the size can be larger than the chain.
-			uint32_t chain_blocks = map[1] * USERFatFS.csize;
-			if (total > chain_blocks) total = chain_blocks;
-			*start_sector = Cluster_To_Sector(map[2]);
-		}
-	}
-	f_close(&read_file);
+	User_File_Location location;
+	uint8_t error = User_File_Locate(name, &location);
+	if (error != 0U) return error;
+	*start_sector = location.start_sector;
+	*blocks = location.size / USER_SD_SECTOR_SIZE;
 
 	uint32_t written;
-	if (User_Logger_IsCurrentFile(name, &written) && written < total) total = written;
-	*blocks = total;
-	return error;
+	if (User_Logger_IsCurrentFile(name, &written) && written < *blocks) *blocks = written;
+	return 0;
 }
 
 static void Handle_Read(const UsbProto_Packet *request) {
@@ -623,6 +615,62 @@ static void Sync_Step() {
 	sync_waiting = false;
 }
 
+static void Handle_Dbc_Info(const UsbProto_Packet *request) {
+	UsbProto_DbcInfo info;
+	uint8_t error = User_Logger_IsMounted() ? User_DBC_Find(&info) : USBPROTO_ERR_NO_CARD;
+	if (error != 0U) Reply_Error(request->type, request->request_id, error);
+	else Reply(request, UsbProto_PutDbcInfo(Small_Payload(), &info));
+}
+
+static void Handle_Dbc_Read(const UsbProto_Packet *request) {
+	uint32_t block;
+	uint16_t len = 0;
+	uint8_t data[USBPROTO_DBC_BLOCK_SIZE];
+	uint8_t error;
+	if (!UsbProto_ParseDbcReadRequest(request, &block)) error = USBPROTO_ERR_BAD_REQUEST;
+	else if (!User_Logger_IsMounted()) error = USBPROTO_ERR_NO_CARD;
+	else error = User_DBC_Read(block, data, &len);
+	if (error != 0U) {
+		Reply_Error(request->type, request->request_id, error);
+		return;
+	}
+	// Not read straight into the packet: live values can be added to the buffer while the card is read.
+	memcpy(Small_Payload(), data, len);
+	Reply(request, len);
+}
+
+static void Handle_Dbc_Write_Start(const UsbProto_Packet *request) {
+	UsbProto_DbcInfo info;
+	uint8_t error;
+	if (!UsbProto_ParseDbcInfo(request, &info)) error = USBPROTO_ERR_BAD_REQUEST;
+	else error = User_Logger_IsMounted() ? User_DBC_WriteStart(&info) : USBPROTO_ERR_NO_CARD;
+	if (error != 0U) Reply_Error(request->type, request->request_id, error);
+	else Reply(request, 0);
+}
+
+static void Handle_Dbc_Write(const UsbProto_Packet *request) {
+	UsbProto_DbcBlock block;
+	uint8_t error;
+	if (!UsbProto_ParseDbcBlock(request, &block)) error = USBPROTO_ERR_BAD_REQUEST;
+	else error = User_Logger_IsMounted() ? User_DBC_Write(&block) : USBPROTO_ERR_NO_CARD;
+	if (error != 0U) Reply_Error(request->type, request->request_id, error);
+	else Reply(request, 0);
+}
+
+static void Handle_Set_Name(const UsbProto_Packet *request) {
+	char name[USBPROTO_NAME_MAX + 1U];
+	uint8_t error = UsbProto_ParseName(request, name) ? User_PanelFile_SetName(name) : USBPROTO_ERR_BAD_REQUEST;
+	if (error != 0U) Reply_Error(request->type, request->request_id, error);
+	else Reply(request, 0);
+}
+
+static void Handle_Set_Mileage(const UsbProto_Packet *request) {
+	uint32_t metres;
+	uint8_t error = UsbProto_ParseMileage(request, &metres) ? User_PanelFile_SetMileage((uint64_t)metres * 1000000U) : USBPROTO_ERR_BAD_REQUEST;
+	if (error != 0U) Reply_Error(request->type, request->request_id, error);
+	else Reply(request, 0);
+}
+
 static void Handle_Request(const UsbProto_Packet *request) {
 	switch (request->type) {
 	case USBPROTO_HELLO:		Handle_Hello(request); break;
@@ -635,6 +683,12 @@ static void Handle_Request(const UsbProto_Packet *request) {
 	case USBPROTO_SYNC:			Handle_Sync(request); break;
 	case USBPROTO_LOG_START:	User_Logger_Start(); Reply(request, 0); break;
 	case USBPROTO_LOG_STOP:		User_Logger_Stop(); Reply(request, 0); break;
+	case USBPROTO_DBC_INFO:		Handle_Dbc_Info(request); break;
+	case USBPROTO_DBC_READ:		Handle_Dbc_Read(request); break;
+	case USBPROTO_DBC_WRITE_START:	Handle_Dbc_Write_Start(request); break;
+	case USBPROTO_DBC_WRITE:	Handle_Dbc_Write(request); break;
+	case USBPROTO_SET_NAME:		Handle_Set_Name(request); break;
+	case USBPROTO_SET_MILEAGE:	Handle_Set_Mileage(request); break;
 	default:					Reply_Error(request->type, request->request_id, USBPROTO_ERR_UNKNOWN_TYPE); break;
 	}
 }
@@ -693,6 +747,8 @@ void User_USB_Poll() {
 		if (reader.active) Reader_Abort();
 	}
 
+	if (!User_Logger_IsMounted()) User_DBC_Reset();
+
 	Process_Rx();
 	Sync_Step();
 	Reader_Step();
@@ -702,6 +758,10 @@ void User_USB_Poll() {
 }
 
 // A transfer in flight does not count: its completion interrupt wakes the main loop.
+bool User_USB_IsDownloading() {
+	return reader.active;
+}
+
 bool User_USB_IsBusy() {
 	if (!Usb_Ready()) return false;
 	bool tx_waiting = tx_kind == TX_NONE && (small_fill[small_append] > 0U || read_bufs[reader.send_next].state == BUF_READY);

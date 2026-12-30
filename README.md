@@ -81,6 +81,9 @@ It needs [bun](https://bun.sh), and gcc and make for the simulated panel. In `we
 - `bun test` and `bun run typecheck` check the code, and `./build.sh` publishes it to GitHub Pages.
 
 The app shows the panel's status and live values, sets its clock, starts and stops logging, shows the live CAN traffic (decoded with a DBC file), downloads logs and exports them as decoded CSV or xlsx, or as raw CSV or candump.
+A DBC file can be saved on the panel's SD card. The app then uses it by default for everyone who connects to that panel.
+The panel also counts the car's mileage from the speed signal in that file. Mark the signal with the attribute `JoulemeterValue` = `VehicleSpeed`.
+Each panel can have a name, which the app shows next to its title. The name and the mileage are also kept on the SD card.
 
 ## Firmware behaviour
 
@@ -93,10 +96,10 @@ The app shows the panel's status and live values, sets its clock, starts and sto
   Power is `V × I`, and energy is integrated as a 64-bit integer in nJ over the measured time since the previous tick, so regenerative energy is subtracted.
 - A CAN frame is sent on every tick (see below).
 - CAN1 accepts all messages. Every received frame is timestamped (µs) and put in a 256-frame ring buffer.
-- The logger writes every received frame, and the panel's own energy frames, to the SD card while the car supply is present, or when it is started from the web app. Each session creates `log_YYYYMMDD_HHmmss.bin`
-  (or `log_notime_NNNNNN.bin` without a valid RTC) in 64 MB chunks. Data reaches the card at least once per second, so a power cut loses at most about 1 s.
+- The logger writes every received frame, and the panel's own energy frames, to the SD card while the car supply is present, or when it is started from the web app. Each session creates `log_YYYYMMDD_HHmmss.jmlog`
+  (or `log_notime_NNNNNN.jmlog` without a valid RTC) in 64 MB chunks. Data reaches the card at least once per second, so a power cut loses at most about 1 s.
   Transfers to and from the card are CRC-checked and repeated on an error. Short sessions are trimmed when they end, or at the next power-up after a power cut, and the oldest logs are deleted when the card is full. CAN error states are logged too.
-  Decode a log with `python3 tools/jmlog_decode.py [--csv] log_….bin`. The format and the design are described in AGENTS.md section 2. Not tested on hardware yet.
+  Decode a log with `python3 tools/jmlog_decode.py [--csv] log_….jmlog`. The format and the design are described in AGENTS.md section 2. Not tested on hardware yet.
 - The RTC runs from the 32.768 kHz crystal and is kept on VBAT. It is only set to the default date if it was never set with `User_RTC_Set()` (a backup register marks it valid).
 - USB is a CDC virtual COM port with a binary protocol for the web app: status, clock, file list, downloads, live CAN frames and joulemeter values, start / stop logging (AGENTS.md section 3). Not tested on hardware yet.
 

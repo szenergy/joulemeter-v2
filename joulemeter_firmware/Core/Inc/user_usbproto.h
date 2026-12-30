@@ -21,11 +21,13 @@
 #define USBPROTO_HEADER_SIZE			8U
 #define USBPROTO_MAGIC					0x32564D4AU	// "JMV2" in byte order
 #define USBPROTO_VERSION_MAJOR			1U
-#define USBPROTO_VERSION_MINOR			0U
+#define USBPROTO_VERSION_MINOR			1U			// 1: DBC file on the panel, panel name, mileage
 #define USBPROTO_REPLY					0x80U
 
-#define USBPROTO_NAME_MAX				31U			// File name length, without the terminating NUL
-#define USBPROTO_MAX_REQUEST_PAYLOAD	56U
+#define USBPROTO_NAME_MAX				31U			// File or panel name length, without the terminating NUL
+#define USBPROTO_DBC_BLOCK_SIZE			512U
+#define USBPROTO_DBC_MAX_SIZE			(1024U * 1024U)
+#define USBPROTO_MAX_REQUEST_PAYLOAD	(4U + USBPROTO_DBC_BLOCK_SIZE)	// DBC_WRITE
 #define USBPROTO_LIST_MAX_ENTRIES		12U
 #define USBPROTO_READ_BLOCK_SIZE		512U
 #define USBPROTO_READ_BLOCKS_PER_PACKET	8U
@@ -53,6 +55,12 @@ typedef enum {
 	USBPROTO_STREAM = 0x08,
 	USBPROTO_LOG_START = 0x09,
 	USBPROTO_LOG_STOP = 0x0A,
+	USBPROTO_DBC_INFO = 0x0B,
+	USBPROTO_DBC_READ = 0x0C,
+	USBPROTO_DBC_WRITE_START = 0x0D,
+	USBPROTO_DBC_WRITE = 0x0E,
+	USBPROTO_SET_NAME = 0x0F,
+	USBPROTO_SET_MILEAGE = 0x10,
 	USBPROTO_CAN_BATCH = 0x40,		// Stream messages, request ID 0
 	USBPROTO_LIVE = 0x41,
 	USBPROTO_ERROR = 0x7F,
@@ -68,6 +76,8 @@ typedef enum {
 	USBPROTO_ERR_IO,
 	USBPROTO_ERR_RTC,
 	USBPROTO_ERR_FRAGMENTED,		// READ_FILE needs a contiguous file, as the logger creates them
+	USBPROTO_ERR_NO_SPACE,
+	USBPROTO_ERR_TOO_LARGE,			// The DBC file on the card
 } UsbProto_Error;
 
 typedef enum {
@@ -81,6 +91,15 @@ typedef enum {
 	USBPROTO_LOG_CAR,				// Started by the car supply
 	USBPROTO_LOG_MANUAL,			// Started by LOG_START
 } UsbProto_LogState;
+
+typedef enum {
+	USBPROTO_MILEAGE_NO_DBC,
+	USBPROTO_MILEAGE_READY,
+	USBPROTO_MILEAGE_NOT_MARKED,	// The DBC marks no speed signal
+	USBPROTO_MILEAGE_UNSUPPORTED,	// The marked signal cannot be used
+	USBPROTO_MILEAGE_DBC_UNUSABLE,	// There is a DBC file, but the panel cannot read it
+	USBPROTO_MILEAGE_NO_CARD,		// No usable card to keep it on
+} UsbProto_MileageState;
 
 typedef enum {
 	USBPROTO_READ_COMPLETE,
@@ -117,6 +136,9 @@ typedef struct {
 	uint64_t card_total_bytes;
 	uint32_t can_esr;
 	bool car_session_blocked;		// LOG_STOP: no logging until the car supply goes away and comes back
+	char panel_name[USBPROTO_NAME_MAX + 1U];	// UTF-8, empty if not set
+	uint32_t mileage_m;
+	uint8_t mileage_state;			// UsbProto_MileageState
 } UsbProto_Status;
 
 typedef struct {
@@ -140,6 +162,17 @@ typedef struct {
 	uint8_t result;					// UsbProto_ReadResult
 	uint32_t blocks_sent;
 } UsbProto_ReadEnd;
+
+typedef struct {
+	char name[USBPROTO_NAME_MAX + 1U];
+	uint32_t size;					// Bytes
+} UsbProto_DbcInfo;
+
+typedef struct {
+	uint32_t index;
+	uint16_t length;				// Bytes in data
+	const uint8_t *data;
+} UsbProto_DbcBlock;
 
 typedef struct {
 	uint64_t time_us;
@@ -196,6 +229,18 @@ bool UsbProto_IsReadData(const UsbProto_Packet *packet);
 bool UsbProto_ParseReadData(const UsbProto_Packet *packet, uint32_t *first_block, uint8_t *block_count, const uint8_t **data);
 uint16_t UsbProto_PutReadEnd(uint8_t *payload, const UsbProto_ReadEnd *end);
 bool UsbProto_ParseReadEnd(const UsbProto_Packet *packet, UsbProto_ReadEnd *end);
+
+uint16_t UsbProto_PutDbcInfo(uint8_t *payload, const UsbProto_DbcInfo *info);		// DBC_INFO reply, DBC_WRITE_START
+bool UsbProto_ParseDbcInfo(const UsbProto_Packet *packet, UsbProto_DbcInfo *info);
+uint16_t UsbProto_PutDbcReadRequest(uint8_t *payload, uint32_t block_index);			// The reply is the block's data
+bool UsbProto_ParseDbcReadRequest(const UsbProto_Packet *packet, uint32_t *block_index);
+uint16_t UsbProto_PutDbcBlock(uint8_t *payload, const UsbProto_DbcBlock *block);
+bool UsbProto_ParseDbcBlock(const UsbProto_Packet *packet, UsbProto_DbcBlock *block);
+
+uint16_t UsbProto_PutName(uint8_t *payload, const char *name);		// SET_NAME
+bool UsbProto_ParseName(const UsbProto_Packet *packet, char name[USBPROTO_NAME_MAX + 1U]);
+uint16_t UsbProto_PutMileage(uint8_t *payload, uint32_t metres);	// SET_MILEAGE
+bool UsbProto_ParseMileage(const UsbProto_Packet *packet, uint32_t *metres);
 
 uint16_t UsbProto_PutByte(uint8_t *payload, uint8_t value);		// CANCEL (request ID), STREAM (mask)
 bool UsbProto_ParseByte(const UsbProto_Packet *packet, uint8_t *value);

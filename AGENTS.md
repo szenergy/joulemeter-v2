@@ -101,6 +101,32 @@ The handlers share no data with each other. Each ring buffer has one interrupt w
 - [ ] **[P2]** Add an **energy reset command** (CAN and USB). It calls `User_INA229_ResetEnergy()`.
 - [ ] **[P2]** Use the INA229 ALERT pins (PA8 = U1, PA15 = U2) as conversion-ready or over-current interrupts.
 - [ ] **[P2]** Send die temperature and diagnostic flags (`DIAG_ALRT`) on CAN.
+- [x] **[P1]** Mileage from the speed signal marked in the DBC (see "Mileage"). **Not tested on hardware** yet.
+- [ ] **[P1]** Check on the board that the mileage and the panel name survive power cuts, also during a write, and compare the mileage with a known distance.
+
+### Mileage
+
+The panel counts the total distance driven from the car's speed signal. It finds the signal in the DBC file on its SD card (see "DBC on the panel" in section 3).
+
+- **The mark:** the DBC has a signal attribute `JoulemeterValue`, an enum. The signal whose value is `VehicleSpeed` is the vehicle speed. Other values can be added to the enum later.
+  Only an explicit `BA_ "JoulemeterValue" SG_ …` line counts. The attribute's default value is ignored, because it applies to every signal without such a line.
+- **Usable signals:** exactly one marked signal, not multiplexed, at most 32 bits (integer or float), with the unit `km/h`, `kmh`, `kph`, `m/s` or `mph`. Otherwise nothing is counted, and the status says so.
+- `user_dbcsignal.c` (pure C, host tests) reads the DBC line by line in two passes, because the mark comes after the signal's definition. The web app's `dbc.ts` is a separate, complete parser.
+- `user_mileage.c` reads one sector per main loop pass, after each mount and after an upload. The signal stays in RAM, so counting goes on without a card, but not after a power-up without one. It waits while a download runs.
+- Distance = average of two speeds × the time between their frames. Driving backwards counts too. A gap of more than 1 s between two speed frames is not counted.
+- It counts whenever speed frames arrive, also when nothing is logged.
+
+### Name and mileage on the card
+
+The panel's name and mileage are in `panel.dat` on the SD card, next to the DBC file, so all three move with the card. `user_panelfile.c` reads and writes it.
+
+- The file is 64 KB and contiguous. It is reserved once and then written as raw sectors, so saving never touches the FAT. Log cleanup never deletes it.
+- It holds two copies, 32 KB apart, each one sector with a sequence number, the name, the mileage and a CRC-32. They are written in turn, so a power cut can only damage the older one, and the newest valid copy is loaded.
+- The mileage is saved every 10 s while driving and 1 s after the last movement, so a power cut loses at most about 10 s of driving. That is about 360 writes per hour, against about 3600 or more for the logs. The name and a mileage set by the web app are saved before the reply.
+- The write is non-blocking, like the logger's. While it runs, the logger, the downloads and the DBC reader wait.
+- An unreadable copy counts as an invalid one, and the next save writes it again. If a copy cannot be written twice in a row, the file is given up until the card is removed, so a worn-out card does not stop the logs.
+- A save that is reported as failed can be on the card anyway. After the next mount, its distance is then not added again.
+- Without a usable card, the distance is counted in RAM and added to the next card's mileage. The name and mileage cannot be set then, and the status says so.
 
 ## 2. CAN datalogger (SD card)
 
@@ -160,8 +186,8 @@ The SD driver writes one block, then polls the card's busy state from the main l
 While the driver is busy, the main loop does not enter WFI (otherwise it would only poll at 20 Hz on a quiet bus). That costs energy only during the write window.
 
 **Files.** All files are in the root directory (no subdirectories).
-- With a valid RTC: `log_YYYYMMDD_HHmmss.bin`, the same naming as the existing logs. If the name already exists (two power-ups in the same second), `_2`, `_3`, … is added.
-- Without a valid RTC: `log_notime_NNNNNN.bin`, where `NNNNNN` is one more than the highest number already on the card.
+- With a valid RTC: `log_YYYYMMDD_HHmmss.jmlog`, the same naming as the existing logs. If the name already exists (two power-ups in the same second), `_2`, `_3`, … is added.
+- Without a valid RTC: `log_notime_NNNNNN.jmlog`, where `NNNNNN` is one more than the highest number already on the card.
 - These names need long file name support (`_USE_LFN`).
 - Each file is one **chunk of at most 64 MB** (about 1.5 h). A longer session continues in a new file, named with the time that chunk starts. The session header record holds the session ID and chunk index, so the decoder can join the chunks.
   Small chunks also make `f_expand` succeed on a fragmented card, and they keep the metadata changes small.
@@ -176,8 +202,12 @@ The blocking FatFs steps (mount, cleanup, create) delay the 20 Hz frames once. E
 - No card (`SD_CD` high) → wait. Card inserted → initialise and mount.
 - Create the chunk file, write the session header block, then log.
 - Card removed or write error → abandon the file (what was written stays readable), re-initialise, start a new chunk.
+  `Mount()` calls `User_SD_Init()` itself, because ST's `disk_initialize()` calls the driver only once per power-up.
+- Unreadable sector (a power cut during a write can leave one): the card reports it with an error token. The read fails, but the card stays ready and logging goes on.
+  Some cards stay silent instead. That counts as a card error, so the files that are read again after every mount (`panel.dat`, the DBC) are given up after a few failures, until the card is removed or a new DBC is uploaded.
 - Trim, once per power-up and after each card insertion, before the first file is created: every log file still at the full chunk size is checked.
   The valid blocks are a prefix, so the end is found by binary search on raw sectors (one read for a full chunk, about 17 otherwise), and `f_truncate` cuts the file there.
+  For an unreadable block, the blocks after it tell if the data goes on. If 8 in a row are unreadable, the file is left alone.
   A file without a valid session block is deleted.
 
 **CAN errors** are polled, not interrupt-driven. The error-state interrupt sources are enabled in `CAN_IER`, but `CAN_IT_ERROR` is not, so the hardware only latches events in `MSR.ERRI` and no interrupt fires.
@@ -228,7 +258,7 @@ Estimated cost: about 400 lines plus host tests, about 3 KB flash and 4–5 KB R
 
 The ticked items are written and build, but are **not tested on hardware** yet. `make` in `tests/` runs the log format tests and an end-to-end decoder test.
 
-- [x] **[P0] (.ioc)** FatFs: `_FS_MINIMIZE = 0` (needed for `f_unlink`, `f_readdir`, `f_getfree`, `f_truncate`), `_USE_EXPAND = 1`, `_USE_LFN = 1` (static buffer) for the `log_…` names, and `_CODE_PAGE = 437`, because code page 1 (ASCII) works only without LFN.
+- [x] **[P0] (.ioc)** FatFs: `_FS_MINIMIZE = 0` (needed for `f_unlink`, `f_readdir`, `f_getfree`, `f_truncate`), `_USE_EXPAND = 1`, `_USE_LFN = 1` (static buffer) for the `log_…` names, and `_CODE_PAGE = 850`, because code page 1 (ASCII) works only without LFN.
 - [x] **[P0] (.ioc)** Enable RNG (for the session ID) and CRC (hardware CRC-32).
 - [x] **[P0]** SD card SPI driver `user_sd.c` on `hspi1`, CS PA2, card detect PA3:
       init at ≤ 400 kHz (CMD0, CMD8, ACMD41, CMD58; SDHC/SDXC, SDSC optional), then full speed. Blocking single-block read and write (for FatFs), and the non-blocking block write with busy polling (for the logger).
@@ -246,7 +276,7 @@ The ticked items are written and build, but are **not tested on hardware** yet. 
 - [x] **[P1]** Host decoder `tools/jmlog_decode.py` (Python 3, standard library only): log → candump text or CSV (`--csv`), sorted by the time since power-up.
       It reimplements the format, so a format change must be made in both `user_logfmt.c` and the decoder. `make` in `tests/` checks that they agree.
       The web app has its own TypeScript decoder, checked against the same expected output (section 3).
-- [x] **[P1]** Panel simulation `tests/test_panel.c` with `tests/sim/`: runs the real `user_sd.c`, `user_logger.c`, `user_usb.c` and FatFs on a PC, with a simulated SD card (byte by byte, checks CRCs, can damage transfers) and USB host. Part of `make` in `tests/`.
+- [x] **[P1]** Panel simulation `tests/test_panel.c` with `tests/sim/`: runs the real `user_sd.c`, `user_logger.c`, `user_usb.c` and FatFs on a PC, with a simulated SD card (byte by byte, checks CRCs, loses its state when it is removed, can damage transfers, fail writes and have unreadable sectors) and USB host. Part of `make` in `tests/`.
       It does not cover the HAL, the interrupts, real timing or the behaviour of real cards.
 - [ ] **[P1]** Power-cut test on the bench: switch the supply off at random times (relay, 100+ cycles). Then check that every file decodes, that the data loss is ≤ 1 s, and that a PC disk check finds no errors other than lost clusters.
 - [ ] **[P1]** Buy and test an industrial SD card with power-loss protection, and use it for the power-cut test.
@@ -264,7 +294,7 @@ The ticked items are written and build, but are **not tested on hardware** yet. 
 - Logs are downloaded both **with the car on** (logging keeps running during the download) and **on the bench** with USB power only.
   USB alone powers the whole board (U4 LDO → U5 TPS2117 power mux, the car buck has priority), including the CAN transceiver, both INA229s and the SD card. There is no VBUS sense pin.
 - The web app must work **offline** at the track after it was opened once (PWA).
-- Features: list, download and save logs; live CAN traffic and live joulemeter values; set the panel's RTC; export logs as decoded CSV / xlsx (from the car's DBC file), as raw CSV / candump, or as the original `.bin`.
+- Features: list, download and save logs; live CAN traffic and live joulemeter values; set the panel's RTC; export logs as decoded CSV / xlsx (from the car's DBC file), as raw CSV / candump, or as the original `.jmlog`.
   Each car has its own DBC. Exports contain **DBC signals only**: the derived columns of the old LabVIEW export (lap and race times, distances, joules, efficiency, …) are calculated afterwards in other tools.
 - The web app is a **standalone app**, separate from the team's log analyser (SZenergy Pro Analyser). It uses the same UI tools (React, Vite, bun), but not the analyser's Rust core.
 - The log format (`user_logfmt.c`) and the USB protocol (`user_usbproto.c`) are pure C, and are ported to TypeScript in the web app. Shared test data written by the C code keeps the two in step (see "Web app").
@@ -288,7 +318,7 @@ There is no CRC in the packets: USB bulk transfers are CRC-checked and retried b
 
 **Starting clean.** The web app opens the port, sets DTR (`setSignals({ dataTerminalReady: true })`) and sends `HELLO`. On the rising edge of DTR, the panel clears its RX ring, its TX queue and its parser, so each connection starts at a packet boundary.
 If either side sees a bad header (wrong sync word, or the length check does not match), it skips bytes until the next sync word. The panel then replies `ERROR` "framing".
-Requests are small (well under 64 bytes). Only the panel sends large packets.
+Requests are at most 516 bytes of payload (a `DBC_WRITE` block), and most are under 64 bytes. Only the panel sends larger packets.
 
 A reply has the request's type with bit 7 set, or the type `ERROR` with an error code. Unknown types get `ERROR` "unknown type", so old firmware and new web apps can find out what the other side supports.
 `HELLO` returns a protocol version. The web app refuses to work with a different major version.
@@ -298,7 +328,7 @@ A reply has the request's type with bit 7 set, or the type `ERROR` with an error
 | Type | Request    | Request payload                    | Reply payload                                                                                     |
 | ---- | ---------- | ---------------------------------- | ------------------------------------------------------------------------------------------------- |
 | 0x01 | HELLO      | none                               | Magic, protocol version, firmware version, MCU unique ID                                          |
-| 0x02 | GET_STATUS | none                               | RTC date/time and `User_Time_Us` read at the same moment, RTC valid flag, car supply present, card state, logger state (idle, logging started by the car supply, logging started by `LOG_START`), current file name and blocks written, card free / total bytes (cached, because `f_getfree` can take seconds), CAN error state, "car session blocked" flag (the car supply is present, but `LOG_STOP` ended the session) |
+| 0x02 | GET_STATUS | none                               | RTC date/time and `User_Time_Us` read at the same moment, RTC valid flag, car supply present, card state, logger state (idle, logging started by the car supply, logging started by `LOG_START`), current file name and blocks written, card free / total bytes (cached, because `f_getfree` can take seconds), CAN error state, "car session blocked" flag (the car supply is present, but `LOG_STOP` ended the session), panel name, mileage in metres and why it is not counting |
 | 0x03 | SET_TIME   | date/time                          | none. Calls `User_RTC_Set`, which also writes the time-set record                                 |
 | 0x04 | LIST_FILES | start index                        | Up to N entries: name, size, FAT date/time, "being written" flag, session ID and chunk index from the file's first block (with a flag that says if they could be read). In directory order. The host repeats with a higher index until it gets no entries |
 | 0x05 | READ_FILE  | name, first block, block count     | A stream of data packets, then an end packet (see "Downloads")                                    |
@@ -307,6 +337,12 @@ A reply has the request's type with bit 7 set, or the type `ERROR` with an error
 | 0x08 | STREAM     | bit mask (CAN frames, live values) | none. Streams stop when DTR goes low or the USB is suspended                                      |
 | 0x09 | LOG_START  | none                               | none. Starts a session now, also without the car supply (see "Logging and the power source")     |
 | 0x0A | LOG_STOP   | none                               | none. Ends the current session: flush, trim, close                                                |
+| 0x0B | DBC_INFO   | none                               | Name and size of the DBC file on the card. Error "not found" if there is none                     |
+| 0x0C | DBC_READ   | block index                        | The block's data: 512 bytes, or less for the last block. Needs a `DBC_INFO` first                 |
+| 0x0D | DBC_WRITE_START | name, size                    | none. Deletes the `.dbc` files on the card and reserves room for the new one                      |
+| 0x0E | DBC_WRITE  | block index, data                  | none, when the block is on the card. The blocks come in order, but block 0 comes last             |
+| 0x0F | SET_NAME   | name (UTF-8, at most 31 bytes)     | none. An empty name removes it                                                                    |
+| 0x10 | SET_MILEAGE | metres                            | none                                                                                              |
 
 **Stream messages** (panel → host, request ID 0):
 
@@ -344,6 +380,18 @@ The CPU only polls for each sector's start token and starts the DMA. FatFs is no
 **Speed.** SPI1 runs at 8 Mbit/s, the fastest with the 16 MHz clock (1 MB/s on the wire). USB full speed also gives about 1 MB/s for CDC in practice. With the pipeline, expect about 0.8–0.9 MB/s:
 a full 64 MB chunk in about 75 s, and a 20-minute session (about 15 MB) in about 20 s.
 A faster system clock would raise the SPI limit, but it costs energy the whole time the car runs, and the USB limit stays. It is only a fallback if the measured speed is far below this.
+
+### DBC on the panel
+
+One DBC file can be stored on the SD card, so that anyone who connects to the car gets the right version without asking. The panel only stores it, the web app decodes with it.
+
+- It is a normal file in the root directory with its own name, so it can also be copied there with a card reader. The first complete `.dbc` file counts. Log cleanup never deletes it.
+  A file that is fragmented, too large or unreadable is not used. The status then says that the DBC cannot be used, and the app stops using its own copy of the old one.
+- An upload replaces **all** `.dbc` files on the card. The name must be plain ASCII and at most 31 characters (the web app changes it if needed), and the size at most 1 MB.
+- `user_dbc.c` reserves the file with `f_expand` and then writes raw sectors, the same as the logger, so FatFs has no file open between two requests (`_FS_LOCK` is 1).
+- **Interrupted upload:** the old file is deleted first, and the first block of the new one holds zeros until all the other blocks are written. A file that starts with a zero byte is never used, so after a power cut there is no DBC on the panel, but never half of one. It has to be uploaded again.
+- The blocks are read and written one request at a time with the CRC-checked single-sector functions, so this also works while logging. `READ_FILE` is not used, because its data is only checked by the log blocks' own CRC.
+- When the card is not mounted any more, an upload in progress is dropped, so nothing is written to the next card.
 
 ### Logging and the power source
 
@@ -385,19 +433,22 @@ The panel logs only while the **car supply is present**, or when a session was *
 - **Status page:** RTC time compared with the PC's clock, card state, free space, car supply, logging state (and whether the car or the web app started it) with Start / Stop buttons, current file and when the recording started (from the name of its first file), CAN error state, live joulemeter values.
   "Recording" is shown only when there is a current file and its block count grows. Otherwise the page says **"not recording"** and why: no card, card error, no car supply, or stopped with `LOG_STOP` until the car is switched off and on. The logger state alone is not enough: it also says "started by the car supply" when there is no card.
   The clock can be set with one button, and optionally automatically on connect when it is off by more than 2 s. The RTC holds the PC's **local** time, the same as the old log names. `SET_TIME` has no sub-seconds, so it is sent at the start of a PC second.
+  The panel's name and mileage are also shown and set here. The name is in the header of every page, next to the app's title.
 - **Files page:** the list of logs, grouped by session ID and sorted by chunk index. A session can have a `log_notime_…` first chunk and dated later ones, so the names are not used for this.
   Files can come and go between two list pages while logging, so the app removes duplicates.
   - The user picks the target first (the browser only opens the dialog right after a click): one file, or a folder for a session with several chunks. The browser does not allow the Downloads, Documents and Desktop folders themselves, only folders inside them, so the app says that.
-  - The original `.bin` is written to disk as it arrives. Every block is checked (magic, session ID, sequence number, CRC). A bad block is requested again up to 2 times, then it is kept and reported.
+  - The original `.jmlog` is written to disk as it arrives. Every block is checked (magic, session ID, sequence number, CRC). A bad block is requested again up to 2 times, then it is kept and reported.
   - The browser puts the data in the real file only when it is closed. So after a cancel or a lost connection, the app closes the partial file and says that it is incomplete.
   - A log on the panel is exported in two steps: download, then export from the downloaded file.
-  - `.bin` files from a card reader can be opened directly.
+  - `.jmlog` files from a card reader can be opened directly.
 - **Live page:** one row per CAN ID with the message name from the DBC, last data, rate and count, and below it a card for each message with its decoded signals (value tables shown as text). It can be paused.
   The button with the name of the active DBC opens a dialog with the loaded DBC files. The export form uses the same one.
 - **DBC:** read by a small parser of our own, which uses only the messages, signals, value tables and signal types and skips everything else. Decoding supports Intel and Motorola byte order, signed and unsigned, factor, offset, unit, value tables (`VAL_`) and float signals (`SIG_VALTYPE_`). Extended IDs have bit 31 set in the DBC, the same as in the log, so the IDs are compared as they are.
   It must cope with CRLF, Windows-1252 text (`°C`), comments over several lines, the `VECTOR__INDEPENDENT_SIG_MSG` pseudo-message, frames shorter than the DBC says (their missing signals stay empty), and signals with factor 0 such as `RESERVED` (skipped).
   Multiplexed signals are not decoded yet, so the app warns if a DBC has them instead of showing wrong values.
   The user loads a DBC from disk, and the app keeps the loaded DBCs (IndexedDB), so each car's file is chosen once. Nothing is bundled with the app.
+  **The DBC on the panel is the default.** The app reads it when the panel connects or its card comes back, and keeps a copy for each panel ID, so logs of that panel can be exported without the panel. "Save to panel" in the DBC dialog stores a loaded file on the card.
+  The user can still choose another file or none. That choice is dropped when the file on the panel is not the same as last time, so everybody gets the new version.
   The choice is remembered for each panel ID (from `HELLO`, or from the log's session record). Panels and cards can move between cars, so the live page and the export dialog always show the active DBC and let the user change it.
   `tests/samples/SZElectron_2027.dbc` is the test DBC. It also defines the panel's own `JouleMeter` frame (0x350), and it matches `Send_Energy_CAN`.
 - **Time:**
@@ -417,7 +468,7 @@ The panel logs only while the **car supply is present**, or when a session was *
     A 1.5 h chunk at 20 Hz is about 100 000 rows. With 40 signals that is 4 million cells, too much to hold in RAM. `Date_Time` gets a real date format. A file over 4 GB is refused with a clear message. A separate sheet lists the events (CAN errors, dropped frames, time set).
     Excel allows at most 1 048 576 rows, so the per-frame layout is split over several sheets when it is longer (a full chunk at 600 frames/s is about 3.2 million rows). The app suggests CSV for such logs.
   - **Raw CSV / candump**: the undecoded frames, the same output as `tools/jmlog_decode.py`, so both are checked against `tests/expected_decode.txt`.
-  - **Original `.bin`**, unchanged.
+  - **Original `.jmlog`**, unchanged.
 - **Offline use and updates:** all files including the HTML are stored at the first visit, and the app shows when it is ready for offline use, and its version. A new version is installed only when the user agrees (`registerType: 'prompt'`), and never during a transfer.
   Do not copy the analyser's PWA settings: they do not store the HTML, and they reload open tabs on an update. Both apps can share one `github.io` origin, so the database and cache names start with `joulemeter-`.
 - **Working without a PCB:** the serial port is behind a small interface with two other implementations:
@@ -440,6 +491,7 @@ Firmware (the ticked code items are written and build, but are **not tested on h
 - [ ] **[P0]** Measure the download speed on USB power. With the logger running, check that the download and the log are both complete.
 - [ ] **[P0]** Check with several cards that pausing a multi-block read between sectors works (see "Downloads", step 4).
 - [x] **[P0]** `STREAM`: the logger passes each frame and event to the USB stream as well as to the block pool. `LIVE` from `User_INA229_Read`.
+- [x] **[P1]** `user_dbc.c`: one DBC file on the card, `DBC_INFO` / `DBC_READ` / `DBC_WRITE_START` / `DBC_WRITE` (see "DBC on the panel").
 - [x] **[P1]** Logging only while the car supply is present, `LOG_START` / `LOG_STOP`, trim at the end of a session (see "Logging and the power source").
 - [ ] **[P2]** `RESET_ENERGY` (the section 1 item), `DELETE_FILE` (refused for the file being written).
 - [ ] **[P2]** Firmware update from the web app: a request writes a magic value to a backup register and resets, and early boot jumps to the STM32's system bootloader, which speaks USB DFU (WebUSB).
@@ -453,10 +505,11 @@ Web app (`webapp/`):
 - [x] **[P0]** `logfmt.ts` and `usbproto.ts` with `bun test`: the sample log must match `tests/expected_decode.txt`, and the USB packets must match in both directions.
 - [x] **[P0]** Connection (states, timeouts, reconnect, see "Connection"), tested with the fake panel. Status page with "not recording" reasons, set clock, start / stop logging.
       Web Serial itself (`serial-port.ts`) is not tested, it needs a real panel.
-- [x] **[P0]** Files page: list and download `.bin` (with block checks, progress, cancel, resume, and the file being written), open local `.bin` files. Port opened with `bufferSize` 1 MiB.
+- [x] **[P0]** Files page: list and download `.jmlog` (with block checks, progress, cancel, resume, and the file being written), open local `.jmlog` files. Port opened with `bufferSize` 1 MiB.
 - [x] **[P0]** Raw CSV / candump export.
 - [x] **[P0]** Live page with raw frames. (The live joulemeter values are on the status page.)
 - [x] **[P1]** DBC parser (`dbc.ts`) and loading, signal decoding, per-car DBC selection, decoded live view.
+- [x] **[P1]** The panel's DBC as the default (`panel-dbc.ts`), and "Save to panel".
 - [x] **[P1]** Decoded exports (`tableexport.ts`, `xlsx.ts`, `zip.ts`): CSV and xlsx, both layouts, both CSV formats, chunk joining and gaps. Checked against tables made in Python with `cantools` from a log of the simulated panel (`uv run tests/make_table_fixtures.py`, the result is committed).
       A full 64 MB chunk takes about 15–30 s and under 100 MB of RAM. The xlsx files open in openpyxl and in OnlyOffice's converter.
 - [ ] **[P1]** Open an exported xlsx in Excel and LibreOffice, and a Hungarian CSV in a Hungarian Excel.
