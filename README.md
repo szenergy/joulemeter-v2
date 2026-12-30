@@ -39,7 +39,7 @@ The web app:
 
 ## Hardware
 
-Schematic: [`joulmeter_v2_pcb.pdf`](joulmeter_v2_pcb.pdf).
+The schematic and the datasheets are not in this repository.
 
 - **MCU:** STM32L452CEU6 with a 16MHz HSE crystal
 - **Power:** TPSM365 buck for 48V operation + LP38690 LDO for USB 5 V
@@ -50,7 +50,6 @@ Schematic: [`joulmeter_v2_pcb.pdf`](joulmeter_v2_pcb.pdf).
 ## Repository layout
 
 ```
-joulmeter_v2_pcb.pdf          Schematic
 joulemeter_firmware/          STM32CubeIDE project
 ├── joulemeter_firmware.ioc   CubeMX configuration (source of truth for pins/clocks/peripherals)
 ├── Core/Src/main.c           CubeMX-generated init; calls User_Init() / User_Loop()

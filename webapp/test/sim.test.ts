@@ -76,7 +76,7 @@ test("a DBC file on the panel is saved, read back and replaced", async () => {
   const client = new PanelClient(port);
   await client.connect();
   expect(await client.readDbc()).toBeNull();
-  const bytes = await Bun.file(`${import.meta.dir}/../../tests/samples/SZElectron_2027.dbc`).bytes();
+  const bytes = await Bun.file(`${import.meta.dir}/../../tests/fixtures/car.dbc`).bytes();
   await client.writeDbc("SZElectron_2027.dbc", bytes);
   expect(await client.readDbc()).toEqual({ name: "SZElectron_2027.dbc", bytes });
   const other = Uint8Array.from({ length: 1024 }, (_, i) => 65 + (i % 26));
@@ -128,7 +128,7 @@ test("the panel keeps its name, and counts the mileage with its DBC file", async
   await until(async () => (await client.getStatus()).cardState === CardState.ready);
   expect(await client.getStatus()).toMatchObject({ panelName: "", mileageM: 0, mileageState: MileageState.notMarked });
   await client.setName("Elektron, 1. autó");
-  await client.writeDbc("car.dbc", await Bun.file(`${import.meta.dir}/../../tests/samples/SZElectron_2027.dbc`).bytes());
+  await client.writeDbc("car.dbc", await Bun.file(`${import.meta.dir}/../../tests/fixtures/car.dbc`).bytes());
   await client.setMileage(1_234_000);
   panel.send("V", "48");
   await until(async () => (await client.getStatus()).mileageM >= 1_234_005);

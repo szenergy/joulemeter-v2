@@ -539,7 +539,7 @@ static void Test_Dbc_File() {
 static uint8_t speed_dbc[20000];
 
 static uint32_t Load_Speed_Dbc() {
-	FILE *f = fopen("samples/SZElectron_2027.dbc", "rb");
+	FILE *f = fopen("fixtures/car.dbc", "rb");
 	CHECK(f != NULL);
 	uint32_t size = f == NULL ? 0U : (uint32_t)fread(speed_dbc, 1, sizeof speed_dbc, f);
 	if (f != NULL) fclose(f);
@@ -792,6 +792,8 @@ static void Test_Unreadable_Dbc(bool silent) {
 	sim_faults.bad_sector = First_Sector("speed.dbc") + 3U;
 	Reinsert_Card();
 	Sim_Run_Ms(20000);
+	// Longer when the logger has to delete old logs before it can create a file.
+	for (int i = 0; i < 40 && Get_Status().mileage_state != USBPROTO_MILEAGE_DBC_UNUSABLE; i++) Sim_Run_Ms(1000);
 	CHECK(Get_Status().mileage_state == USBPROTO_MILEAGE_DBC_UNUSABLE);
 	uint32_t logs = Count_Logs();
 	Drive_At(3600, 400);

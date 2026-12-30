@@ -28,7 +28,7 @@ def number(value):
 
 
 def main():
-    database = cantools.database.load_file(TESTS / "samples/SZElectron_2027.dbc", encoding="cp1252", strict=False)
+    database = cantools.database.load_file(TESTS / "fixtures/car.dbc", encoding="cp1252", strict=False)
     raw = subprocess.run(
         [sys.executable, TESTS.parent / "tools/jmlog_decode.py", "--csv", FIXTURES / "car_log.jmlog"], capture_output=True, text=True, check=True
     ).stdout

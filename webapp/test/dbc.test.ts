@@ -4,7 +4,7 @@ import { DbcError, dbcBytesToText, decodeSignal, formatSignal, parseDbc, type Db
 
 const TESTS = `${import.meta.dir}/../../tests`;
 const load = async (path: string) => parseDbc(dbcBytesToText(await Bun.file(`${TESTS}/${path}`).bytes()));
-const car = await load("samples/SZElectron_2027.dbc");
+const car = await load("fixtures/car.dbc");
 const synthetic = await load("fixtures/synthetic.dbc");
 
 const signalOf = (dbc: Dbc, id: number, name: string) => dbc.messages.get(id)!.signals.find((s) => s.name === name)!;

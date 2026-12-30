@@ -42,7 +42,7 @@ static bool Decodes_To(uint32_t id, uint8_t dlc, const uint8_t *data, float expe
 
 static void Test_Car_Dbc() {
 	static char text[100000];
-	FILE *f = fopen("samples/SZElectron_2027.dbc", "rb");
+	FILE *f = fopen("fixtures/car.dbc", "rb");
 	CHECK(f != NULL);
 	if (f == NULL) return;
 	size_t size = fread(text, 1, sizeof text, f);

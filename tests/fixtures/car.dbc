@@ -1,0 +1,68 @@
+VERSION ""
+
+NS_ :
+	CM_
+	BA_DEF_
+	BA_
+	VAL_
+	BA_DEF_DEF_
+
+BS_:
+
+BU_: Panel JouleMeter Controller Motor Battery
+
+
+BO_ 512 Wheel: 4 Controller
+ SG_ WheelSpeed : 7|16@0+ (0.01,0) [0|300] "km/h"  Panel
+ SG_ WheelDirection : 16|1@0+ (1,0) [0|1] ""  Panel
+ SG_ RESERVED : 23|7@0+ (0,0) [0|0] "" Vector__XXX
+
+BO_ 513 Pedals: 2 Controller
+ SG_ Throttle : 0|8@1+ (0.5,0) [0|100] "%"  Panel
+ SG_ BrakePressed : 8|1@1+ (1,0) [0|1] ""  Panel
+
+BO_ 514 BatteryCells: 5 Battery
+ SG_ CellVoltageMin : 7|16@0+ (0.001,0) [0|5] "V" Vector__XXX
+ SG_ CellVoltageMax : 23|16@0+ (0.001,0) [0|5] "V" Vector__XXX
+ SG_ BatteryTemperature : 39|8@0- (1,0) [-40|100] "C"  Panel
+
+BO_ 848 JouleMeter: 8 JouleMeter
+ SG_ JouleMeter_Energy : 7|24@0- (0.1,0) [-838000|838000] "J"  Panel
+ SG_ JouleMeter_Voltage : 31|16@0+ (0.001,0) [0|65] "V"  Panel
+ SG_ JouleMeter_Current : 47|24@0- (0.001,0) [-60|60] "A"  Panel
+
+BO_ 2147484416 MotorState: 8 Motor
+ SG_ MotorSpeed : 7|32@0- (1,0) [0|0] "rpm"  Panel
+ SG_ MotorCurrent : 39|16@0- (0.1,0) [0|0] "A"  Panel
+ SG_ MotorTemperature : 55|16@0- (0.1,0) [0|0] "C"  Panel
+
+BO_ 2147484417 MotorEnergy: 8 Motor
+ SG_ EnergyUsed : 7|32@0- (0.0001,0) [0|0] "Wh" Vector__XXX
+ SG_ EnergyRecovered : 39|32@0- (0.0001,0) [0|0] "Wh" Vector__XXX
+
+BO_ 2147484418 MotorCommand: 4 Vector__XXX
+ SG_ TorqueRequest : 7|32@0- (0.00001,0) [-1|1] "" Vector__XXX
+
+
+
+CM_ "A made-up car, for the tests and the simulated panel. Only the JouleMeter message is real: it is the panel's own.";
+CM_ BO_ 2147484418 "Never sent by the simulated panel, so its columns stay empty in an export.";
+CM_ SG_ 512 WheelSpeed "Marked as the vehicle speed below, so the panel counts the mileage with it.";
+CM_ SG_ 2147484418 TorqueRequest "Fraction of the highest torque";
+
+
+VAL_ 512 WheelDirection 0 "Backwards" 1 "Forward" ;
+BA_DEF_  "BusType" STRING ;
+BA_DEF_ BO_  "VFrameFormat" ENUM  "StandardCAN","ExtendedCAN","reserved","J1939PG";
+BA_DEF_ BO_  "GenMsgCycleTime" FLOAT 0 0;
+BA_DEF_ SG_  "GenSigStartValue" FLOAT 0 0;
+BA_DEF_ SG_  "JoulemeterValue" ENUM  "None","VehicleSpeed";
+BA_DEF_DEF_  "BusType" "CAN";
+BA_DEF_DEF_  "VFrameFormat" "StandardCAN";
+BA_DEF_DEF_  "GenMsgCycleTime" 0.05;
+BA_DEF_DEF_  "GenSigStartValue" 0;
+BA_DEF_DEF_  "JoulemeterValue" "None";
+BA_ "VFrameFormat" BO_ 2147484416 1;
+BA_ "VFrameFormat" BO_ 2147484417 1;
+BA_ "VFrameFormat" BO_ 2147484418 1;
+BA_ "JoulemeterValue" SG_ 512 WheelSpeed 1;

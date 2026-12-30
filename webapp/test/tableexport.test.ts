@@ -9,7 +9,7 @@ import { columnName } from "../src/core/xlsx.ts";
 import { ZipWriter } from "../src/core/zip.ts";
 
 const TESTS = `${import.meta.dir}/../../tests`;
-const dbc = parseDbc(dbcBytesToText(await Bun.file(`${TESTS}/samples/SZElectron_2027.dbc`).bytes()));
+const dbc = parseDbc(dbcBytesToText(await Bun.file(`${TESTS}/fixtures/car.dbc`).bytes()));
 
 async function openSession(...files: Blob[]): Promise<LogSession> {
   const chunks = await Promise.all(files.map(async (file, i) => ({ name: `part${i}.jmlog`, file, info: await scanLogFile(file) })));

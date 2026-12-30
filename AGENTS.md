@@ -10,7 +10,8 @@ Read [`README.md`](README.md) first for the project vision and the hardware over
 - Avoid writing in generated files unless necessary.
 - Put application code in `Core/Src/user_*.c` / `Core/Inc/user_*.h`. Use the `User_` prefix for public functions.
 - `INA229/` is a third-party driver. Keep changes to it small and clearly commented.
-- The schematics and datasheets are available in the project root in PDF form.
+- The schematics and datasheets are PDF files in the project root. They are only kept locally: git ignores them, and they must not be published.
+- Nothing about the real car's CAN messages may be committed (DBC files, logs, exports, message layouts). Real files for trying things out go into `tests/samples/`, which git ignores. The tests use the made-up car in `tests/fixtures/car.dbc`.
 - Prefer code that can be checked off-target (pure C modules for record encoding and the USB protocol, with host-side unit tests).
 - The panel can lose power at any time without warning. Every design decision in the logger must assume this.
 - Energy efficiency is a primary concern.
@@ -450,7 +451,7 @@ The panel logs only while the **car supply is present**, or when a session was *
   **The DBC on the panel is the default.** The app reads it when the panel connects or its card comes back, and keeps a copy for each panel ID, so logs of that panel can be exported without the panel. "Save to panel" in the DBC dialog stores a loaded file on the card.
   The user can still choose another file or none. That choice is dropped when the file on the panel is not the same as last time, so everybody gets the new version.
   The choice is remembered for each panel ID (from `HELLO`, or from the log's session record). Panels and cards can move between cars, so the live page and the export dialog always show the active DBC and let the user change it.
-  `tests/samples/SZElectron_2027.dbc` is the test DBC. It also defines the panel's own `JouleMeter` frame (0x350), and it matches `Send_Energy_CAN`.
+  `tests/fixtures/car.dbc` is the test DBC, of a made-up car. It also defines the panel's own `JouleMeter` frame (0x350), and it matches `Send_Energy_CAN`.
 - **Time:**
   - Records are ordered and chunks are joined only by the time since power-up. It is one continuous timeline, and setting the clock does not change it. `Time_[s]` starts at the earliest record of the session, which can be older than the session record.
   - The last valid clock reading of the session (session or time-set record) gives `Date_Time` for **all** rows, also for those before the clock was set. Without a valid reading, `Date_Time` is empty.

@@ -17,7 +17,7 @@ test_usbproto: test_usbproto.c $(FW)/Src/user_usbproto.c $(FW)/Inc/user_usbproto
 	$(CC) $(CFLAGS) -o $@ test_usbproto.c $(FW)/Src/user_usbproto.c $(FW)/Src/user_logfmt.c
 	./test_usbproto
 
-test_dbcsignal: test_dbcsignal.c $(FW)/Src/user_dbcsignal.c $(FW)/Inc/user_dbcsignal.h samples/SZElectron_2027.dbc
+test_dbcsignal: test_dbcsignal.c $(FW)/Src/user_dbcsignal.c $(FW)/Inc/user_dbcsignal.h fixtures/car.dbc
 	$(CC) $(CFLAGS) -o $@ test_dbcsignal.c $(FW)/Src/user_dbcsignal.c -lm
 	./test_dbcsignal
 

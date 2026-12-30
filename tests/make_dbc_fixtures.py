@@ -29,7 +29,7 @@ def random_frames(message, rng):
 def main():
     result = []
     rng = random.Random(1)
-    for path in ("samples/SZElectron_2027.dbc", "fixtures/synthetic.dbc"):
+    for path in ("fixtures/car.dbc", "fixtures/synthetic.dbc"):
         database = cantools.database.load_file(TESTS / path, encoding="cp1252", strict=False)
         frames = []
         for message in database.messages:
